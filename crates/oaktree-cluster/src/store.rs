@@ -74,6 +74,13 @@ impl Cluster {
     }
 
     async fn check(self: &Arc<Self>, shard: Shard, guards: Vec<Guard>) -> Result<(), StorageError> {
+        if let Some(held) = self.replica(shard).filter(|held| held.is_staying())
+            && held.catch_up(Instant::now()).await.is_ok()
+        {
+            return tokio::task::spawn_blocking(move || held.state.view()?.check(&guards))
+                .await
+                .map_err(unavailable)?;
+        }
         match self.ask_shard(shard, Ask::Check(shard, guards)).await?.1 {
             Reply::Done => Ok(()),
             Reply::Conflict(subject) => Err(StorageError::Conflict(subject)),

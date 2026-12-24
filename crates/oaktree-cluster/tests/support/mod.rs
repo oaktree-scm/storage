@@ -100,8 +100,7 @@ impl Net {
         Ok(net)
     }
 
-    pub async fn add(&mut self) -> Tested<usize> {
-        let at = self.nodes.len();
+    async fn place(&self, at: usize) -> Tested<(SocketAddr, String)> {
         let own = ip(self.network, at);
         let held = TcpListener::bind((own, 0)).await?;
         let listen = held.local_addr()?;
@@ -109,6 +108,19 @@ impl Net {
         let door = TcpListener::bind((own, 0)).await?;
         let address = door.local_addr()?.to_string();
         tokio::spawn(relay(door, self.network, at, listen, self.cuts.subscribe()));
+        Ok((listen, address))
+    }
+
+    pub async fn wake_elsewhere(&mut self, at: usize) -> Tested {
+        let (listen, address) = self.place(at).await?;
+        let config = &mut self.nodes[at].config;
+        (config.listen, config.address) = (listen, address);
+        self.wake(at).await
+    }
+
+    pub async fn add(&mut self) -> Tested<usize> {
+        let at = self.nodes.len();
+        let (listen, address) = self.place(at).await?;
         let dir = tempfile::tempdir()?;
         let config = ClusterConfig {
             dir: dir.path().to_path_buf(),
@@ -173,6 +185,15 @@ impl Net {
                         cuts.insert((from, to));
                     }
                 }
+            }
+        });
+    }
+
+    pub fn cut_between(&self, from: usize, to: usize, both_ways: bool) {
+        self.cuts.send_modify(|cuts| {
+            cuts.insert((from, to));
+            if both_ways {
+                cuts.insert((to, from));
             }
         });
     }

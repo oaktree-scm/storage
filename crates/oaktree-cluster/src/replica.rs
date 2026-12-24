@@ -8,8 +8,10 @@ use crate::turns::Turns;
 use crate::wire::{Ask, Member, Reply, Shape};
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::{SHARED, Shard};
+use openraft::alias::VoteOf;
 use openraft::async_runtime::{Instant as _, WatchReceiver};
 use openraft::errors::{ClientWriteError, RaftError};
+use openraft::vote::RaftLeaderId;
 use openraft::{BasicNode, ChangeMembers, Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -165,7 +167,10 @@ impl Replica {
         }
     }
 
-    pub async fn barrier_index(self: &Arc<Self>) -> Result<u64, Option<Member>> {
+    pub async fn barrier_index(
+        self: &Arc<Self>,
+        since: Instant,
+    ) -> Result<u64, Option<Member>> {
         if !self.leads() {
             return Err(self.leader());
         }
@@ -174,7 +179,7 @@ impl Replica {
             let own = Arc::clone(&own);
             async move { own.confirm_leading().await }
         };
-        self.leading.share(work).await.unwrap_or(Err(None))
+        self.leading.share(since, work).await.unwrap_or(Err(None))
     }
 
     async fn confirm_leading(&self) -> Result<u64, Option<Member>> {
@@ -189,21 +194,57 @@ impl Replica {
         }
     }
 
-    async fn pass_barrier(self: &Arc<Self>) -> Result<(), String> {
-        let mut leader = match self.barrier_index().await {
+    async fn followed_vote(&self) -> Option<VoteOf<Oak>> {
+        let vote = self.raft.with_raft_state(|state| *state.vote_ref()).await.ok()?;
+        vote.is_committed().then_some(vote)
+    }
+
+    pub async fn barrier_shared_with(&self, asker: NodeId, vote: VoteOf<Oak>) -> Option<u64> {
+        let own = self.own;
+        let look = self.raft.with_raft_state(move |state| {
+            let leads = *state.vote_ref() == vote
+                && vote.is_committed()
+                && *vote.leader_id().node_id() == own
+                && asker != own;
+            let config = state.membership_state.effective().membership().get_joint_config().clone();
+            let are_enough = !config.is_empty()
+                && config.iter().all(|voters| {
+                    let sure = [own, asker].iter().filter(|id| voters.contains(id)).count();
+                    sure * 2 > voters.len()
+                });
+            state
+                .cluster_committed()
+                .filter(|last| last.leader_id == vote.leader_id().to_committed())
+                .filter(|_| leads && are_enough)
+                .map(|last| last.index)
+        });
+        look.await.ok().flatten()
+    }
+
+    async fn pass_barrier(self: &Arc<Self>, since: Instant) -> Result<(), String> {
+        let mut leader = match self.barrier_index(since).await {
             Ok(_) => return Ok(()),
             Err(leader) => leader.or_else(|| self.leader()),
         };
+        let mut vote = self.followed_vote().await;
+        let mut last = format!("shard {} keeps changing its leader", self.shard);
         for _ in 0..3 {
             let Some(to) = leader.take().filter(|to| to.id != self.own) else {
                 return Err(format!("shard {} has no leader right now", self.shard));
             };
-            let ask = Ask::Barrier(self.shard);
-            let reply = self
-                .links
-                .ask(&to.address, Lane::Quick, &ask, TIME_FOR_BARRIER)
-                .await
-                .map_err(|e| e.to_string())?;
+            let ask = match vote.take() {
+                Some(vote) => Ask::Confirm(self.shard, self.own, vote),
+                None => Ask::Barrier(self.shard),
+            };
+            let reply = match self.links.ask(&to.address, Lane::Quick, &ask, TIME_FOR_BARRIER).await {
+                Ok(reply) => reply,
+                Err(error) if matches!(ask, Ask::Confirm(..)) => {
+                    last = error.to_string();
+                    leader = Some(to);
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             match reply {
                 Reply::Barrier(index) => {
                     return self
@@ -218,7 +259,7 @@ impl Replica {
                 other => return Err(format!("unexpected answer: {other:?}")),
             }
         }
-        Err(format!("shard {} keeps changing its leader", self.shard))
+        Err(last)
     }
 
     pub fn is_fresh(&self, since: Instant) -> bool {
@@ -226,19 +267,19 @@ impl Replica {
         fresh.is_some_and(|as_of| as_of >= since)
     }
 
-    pub async fn catch_up(self: &Arc<Self>) -> Result<(), StorageError> {
+    pub async fn catch_up(self: &Arc<Self>, since: Instant) -> Result<(), StorageError> {
         let own = Arc::clone(self);
         let work = move || {
             let own = Arc::clone(&own);
             async move {
                 let began = Instant::now();
-                own.pass_barrier().await?;
+                own.pass_barrier(began).await?;
                 let mut fresh = own.fresh_as_of.lock().unwrap_or_else(|e| e.into_inner());
                 *fresh = (*fresh).max(Some(began));
                 Ok(())
             }
         };
-        let passed = self.catching_up.share(work).await;
+        let passed = self.catching_up.share(since, work).await;
         passed.unwrap_or_else(|| Err("a read was dropped".to_string())).map_err(unavailable)
     }
 

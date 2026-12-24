@@ -186,8 +186,13 @@ async fn make_trouble(
             _ => dice.below(net.nodes.len()),
         };
         troubles += 1;
-        if dice.below(2) == 0 {
-            net.cut_off(&[victim]);
+        let kind = dice.below(3);
+        if kind < 2 {
+            let other = (victim + 1 + dice.below(net.nodes.len() - 1)) % net.nodes.len();
+            match kind {
+                0 => net.cut_off(&[victim]),
+                _ => net.cut_between(victim, other, dice.below(2) == 0),
+            }
             tokio::time::sleep(Duration::from_millis(2500)).await;
             net.heal();
         } else {
@@ -434,6 +439,40 @@ async fn nodes_come_go_and_are_replaced() -> Tested {
     for at in [2, 3, newest] {
         assert_eq!(count(&net, at).await?, (400, 400), "node {at}");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_can_come_back_at_another_address() -> Tested {
+    trace();
+    let mut net = Net::start(3, 6).await?;
+    net.settle().await?;
+    fill(&net, 0, 0).await?;
+    for at in 0..3 {
+        let before = net.node(at)?.own().clone();
+        net.stop(at).await;
+        let busy = net.catalog((at + 1) % 3)?;
+        blocking(move || busy.transact(|tx| tx.put("sys.test", &format!("{at}"), &at))).await??;
+        net.wake_elsewhere(at).await?;
+        let now = net.node(at)?.own().clone();
+        assert!(now.id == before.id && now.address != before.address, "{now:?}");
+        let watcher = net.node((at + 1) % 3)?;
+        eventually("the others to hear of the new address", || {
+            watcher.layout().is_ok_and(|layout| {
+                layout.nodes.get(&now.id).is_some_and(|held| held.member.address == now.address)
+            })
+        })
+        .await?;
+        let from = 100 * (u32::try_from(at)? + 1);
+        fill(&net, (at + 1) % 3, from).await?;
+        net.settle().await?;
+    }
+    for at in 0..3 {
+        assert_eq!(count(&net, at).await?, (400, 400), "node {at}");
+    }
+    net.stop(0).await;
+    fill(&net, 1, 400).await?;
+    assert_eq!(count(&net, 2).await?, (500, 500), "two at new addresses are still a majority");
     Ok(())
 }
 

@@ -77,6 +77,7 @@ pub enum Ask {
     Fetch(Vec<ObjectId>),
     Status,
     MayLead(Shard),
+    Confirm(Shard, NodeId, VoteOf<Oak>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

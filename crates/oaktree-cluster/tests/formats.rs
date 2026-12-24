@@ -1,9 +1,10 @@
-use oaktree_cluster::command::{Answer, Command, encode};
+use oaktree_cluster::command::{Answer, Command, Oak, encode};
 use oaktree_cluster::wire::{Ask, Founded, Member, Reply};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use oaktree_storage::{
     Append, Commit, Committed, Guard, ObjectKind, RawCasWireFrame, StorageError, Versioned,
 };
+use openraft::alias::VoteOf;
 use std::collections::BTreeMap;
 
 fn commit() -> Commit {
@@ -65,6 +66,7 @@ fn what_nodes_tell_each_other_keeps_its_format() -> Result<(), StorageError> {
         Ask::Fetch(vec![id]),
         Ask::Status,
         Ask::MayLead(3),
+        Ask::Confirm(3, 7, VoteOf::<Oak>::new_committed(4, 2)),
     ];
     marks.extend(asks.iter().map(mark).collect::<Result<Vec<_>, _>>()?);
     let replies = [

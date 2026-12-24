@@ -2,7 +2,7 @@ use crate::blobs::answer_blobs;
 use crate::command::{Answer, Command, NodeId, Proposal, TxId};
 use crate::link::{Answerer, ImageReader, Lane, Links, serve};
 use crate::log::Logs;
-use crate::placement::{Layout, NodeRecord};
+use crate::placement::Layout;
 use crate::replica::{Replica, unavailable};
 use crate::state::{Image, ImageBuilder};
 use crate::store::now_ns;
@@ -110,19 +110,28 @@ async fn join(
     own: &Member,
 ) -> Result<Founded, StorageError> {
     let deadline = Instant::now() + TIME_TO_JOIN;
-    let mut last = "no address to join was given".to_string();
-    while Instant::now() < deadline {
-        for address in &config.join {
-            let ask = Ask::Join(own.clone());
-            match links.ask(address, Lane::Quick, &ask, PATIENCE * 2).await {
-                Ok(Reply::Joined(founded)) => return Ok(founded),
-                Ok(other) => last = format!("{address}: {other:?}"),
-                Err(error) => last = error.to_string(),
+    loop {
+        match announce(&config.join, links, own).await {
+            Ok(founded) => return Ok(founded),
+            Err(last) if Instant::now() > deadline => {
+                return Err(unavailable(format!("could not join the cluster: {last}")));
             }
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Err(unavailable(format!("could not join the cluster: {last}")))
+}
+
+async fn announce(addresses: &[String], links: &Links, own: &Member) -> Result<Founded, String> {
+    let mut last = "no address to join was given".to_string();
+    for address in addresses {
+        let ask = Ask::Join(own.clone());
+        match links.ask(address, Lane::Quick, &ask, PATIENCE * 2).await {
+            Ok(Reply::Joined(founded)) => return Ok(founded),
+            Ok(other) => last = format!("{address}: {other:?}"),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    Err(last)
 }
 
 impl Cluster {
@@ -193,20 +202,39 @@ impl Cluster {
             cluster.announce_first().await?;
         }
         save_identity(&cluster.config, &Identity { node, founded })?;
-        let deadline = Instant::now() + TIME_TO_JOIN;
-        let shared = cluster.replica(SHARED).ok_or_else(|| unavailable("no shared shard"))?;
-        while let Err(error) = shared.catch_up().await {
-            if Instant::now() > deadline {
-                return Err(error);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        cluster.find_the_others().await?;
         cluster.keep_tending();
-        let has_moved = |node: &NodeRecord| node.member.address != cluster.own.address;
-        if cluster.layout()?.nodes.get(&node).is_some_and(has_moved) {
+        if !cluster.is_listed_here(&cluster.layout()?) {
             cluster.admit(cluster.own.clone()).await?;
         }
         Ok(cluster)
+    }
+
+    fn is_listed_here(&self, layout: &Layout) -> bool {
+        layout.nodes.get(&self.own.id).is_some_and(|node| node.member.address == self.own.address)
+    }
+
+    async fn find_the_others(&self) -> Result<(), StorageError> {
+        let deadline = Instant::now() + TIME_TO_JOIN;
+        let shared = self.replica(SHARED).ok_or_else(|| unavailable("no shared shard"))?;
+        loop {
+            let layout = self.layout()?;
+            if !self.is_listed_here(&layout) {
+                let others = layout.staying().filter(|member| member.id != self.own.id);
+                let mut addresses: Vec<String> = others.map(|member| member.address.clone()).collect();
+                addresses.extend(self.config.join.iter().cloned());
+                if !addresses.is_empty()
+                    && let Err(reason) = announce(&addresses, &self.links, &self.own).await
+                {
+                    tracing::warn!(reason, "could not tell the others where this node is now");
+                }
+            }
+            match shared.catch_up(Instant::now()).await {
+                Ok(()) => return Ok(()),
+                Err(error) if Instant::now() > deadline => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
     }
 
     pub fn own(&self) -> &Member {
@@ -296,7 +324,7 @@ impl Cluster {
             return Ok(Some(held));
         }
         self.wait(async move {
-            let caught_up = tokio::time::timeout(SLOW_ANSWER, held.catch_up()).await;
+            let caught_up = tokio::time::timeout(SLOW_ANSWER, held.catch_up(since)).await;
             matches!(caught_up, Ok(Ok(()))).then_some(held)
         })
     }
@@ -631,9 +659,19 @@ impl Cluster {
             Ask::Barrier(shard) => match self.replica(shard) {
                 None => missing(),
                 Some(held) => Ok(held
-                    .barrier_index()
+                    .barrier_index(Instant::now())
                     .await
                     .map_or_else(Reply::Elsewhere, Reply::Barrier)),
+            },
+            Ask::Confirm(shard, asker, vote) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => match held.barrier_shared_with(asker, vote).await {
+                    Some(index) => Ok(Reply::Barrier(index)),
+                    None => Ok(held
+                        .barrier_index(Instant::now())
+                        .await
+                        .map_or_else(Reply::Elsewhere, Reply::Barrier)),
+                },
             },
             Ask::Applied(shard) => match self.replica(shard) {
                 None => missing(),
@@ -652,7 +690,7 @@ impl Cluster {
                 let Some(held) = self.replica(shard) else {
                     return missing();
                 };
-                held.catch_up().await?;
+                held.catch_up(Instant::now()).await?;
                 blocking(Box::new(move || {
                     held.state.view()?.check(&guards)?;
                     Ok(Reply::Done)
@@ -663,7 +701,7 @@ impl Cluster {
                 let Some(held) = self.replica(shard) else {
                     return missing();
                 };
-                held.catch_up().await?;
+                held.catch_up(Instant::now()).await?;
                 let own = Arc::clone(&self);
                 blocking(Box::new(move || {
                     let view = held.state.view()?;
