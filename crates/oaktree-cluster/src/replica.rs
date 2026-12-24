@@ -111,7 +111,9 @@ impl Replica {
     }
 
     pub fn leads(&self) -> bool {
-        self.raft.metrics().borrow_watched().state == ServerState::Leader
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        metrics.running_state.is_ok() && metrics.state == ServerState::Leader
     }
 
     pub fn set_moving_away(&self, is_moving_away: bool) {
@@ -133,7 +135,7 @@ impl Replica {
     pub fn leader(&self) -> Option<Member> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let leader = metrics.current_leader?;
+        let leader = metrics.current_leader.filter(|_| metrics.running_state.is_ok())?;
         let membership = metrics.membership_config.membership();
         membership.get_node(&leader).map(|node| member(leader, node))
     }

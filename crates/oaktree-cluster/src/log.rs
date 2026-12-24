@@ -133,6 +133,10 @@ impl Logs {
         })
     }
 
+    pub fn trouble(&self) -> Option<String> {
+        self.shared.journal.trouble()
+    }
+
     pub fn shard(&self, shard: Shard) -> Result<ShardLog, StorageError> {
         let journal = &self.shared.journal;
         let fact = |kind: u8| journal.fact(shard, kind);

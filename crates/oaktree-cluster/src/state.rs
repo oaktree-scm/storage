@@ -6,7 +6,7 @@ use oaktree_storage::meta_store::{
 };
 use oaktree_storage::placement::Shard;
 use oaktree_storage::{
-    Commit, Committed, Guard, RecordPage, StorageError, Versioned, sync_dir,
+    Commit, Committed, Guard, RecordPage, StorageError, Trouble, Versioned, sync_dir,
 };
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf};
 use openraft::EntryPayload;
@@ -327,6 +327,7 @@ pub struct ShardState {
     database: RwLock<Arc<Database>>,
     writer: Mutex<Writer>,
     revision: watch::Sender<u64>,
+    trouble: Trouble,
 }
 
 fn read_all<K, T>(
@@ -368,7 +369,7 @@ impl Writer {
     }
 }
 
-fn open(path: &Path) -> Result<Database, StorageError> {
+fn open(path: &Path, trouble: &Trouble) -> Result<Database, StorageError> {
     let known = [
         RECORDS.name(),
         RAFT.name(),
@@ -378,7 +379,7 @@ fn open(path: &Path) -> Result<Database, StorageError> {
         DONE_ORDER.name(),
         FENCES.name(),
     ];
-    let database = open_tables(path, &known, CACHE_BYTES)?;
+    let database = open_tables(path, &known, CACHE_BYTES, trouble)?;
     let transaction = database.begin_write().map_err(database_error)?;
     transaction.open_table(RECORDS).map_err(database_error)?;
     transaction.open_table(RAFT).map_err(database_error)?;
@@ -430,7 +431,8 @@ impl View {
 
 impl ShardState {
     pub fn open(path: PathBuf) -> Result<Self, StorageError> {
-        let database = open(&path)?;
+        let trouble = Trouble::default();
+        let database = open(&path, &trouble)?;
         let transaction = database.begin_read().map_err(database_error)?;
         let writer = Writer::read(&transaction)?;
         let revision = read_revision(&transaction.open_table(RECORDS).map_err(database_error)?)?;
@@ -440,6 +442,7 @@ impl ShardState {
             database: RwLock::new(Arc::new(database)),
             writer: Mutex::new(writer),
             revision: watch::channel(revision).0,
+            trouble,
         })
     }
 
@@ -449,6 +452,10 @@ impl ShardState {
 
     fn begin_read(&self) -> Result<ReadTransaction, StorageError> {
         self.database().begin_read().map_err(database_error)
+    }
+
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.seen()
     }
 
     pub fn revisions(&self) -> watch::Receiver<u64> {
@@ -578,6 +585,14 @@ impl ShardState {
     }
 
     pub fn install(&self, meta: &SnapshotMetaOf<Oak>, image: Image) -> Result<(), StorageError> {
+        let installed = self.replace_with(meta, image);
+        if let Err(error @ (StorageError::Io(_) | StorageError::Database(_))) = &installed {
+            self.trouble.note(format_args!("replacing {}: {error}", self.path.display()));
+        }
+        installed
+    }
+
+    fn replace_with(&self, meta: &SnapshotMetaOf<Oak>, image: Image) -> Result<(), StorageError> {
         let incoming = match image {
             Image::Stored(path) => path,
             Image::Live(transaction) => {
@@ -588,7 +603,7 @@ impl ShardState {
         };
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut database = self.database.write().unwrap_or_else(|e| e.into_inner());
-        let fresh = open(&incoming)?;
+        let fresh = open(&incoming, &self.trouble)?;
         let transaction = fresh.begin_write().map_err(database_error)?;
         {
             let mut raft = transaction.open_table(RAFT).map_err(database_error)?;
@@ -688,7 +703,7 @@ impl ImageBuilder {
             _ => {}
         }
         Ok(Self {
-            database: open(&path)?,
+            database: open(&path, &Trouble::default())?,
             path,
         })
     }

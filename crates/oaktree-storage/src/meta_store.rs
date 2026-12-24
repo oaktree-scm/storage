@@ -1,5 +1,6 @@
 use crate::StorageError;
-use crate::segment_cas::wait_for_store;
+use crate::segment_cas::{make_dir, sync_dir, wait_for_store};
+use crate::trouble::{Trouble, WatchedFile};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,8 @@ pub trait MetaStore: Send + Sync {
     }
 
     fn revisions(&self) -> watch::Receiver<u64>;
+
+    fn trouble(&self) -> Option<String>;
 }
 
 pub fn database_error(error: impl std::fmt::Display) -> StorageError {
@@ -339,9 +342,9 @@ impl Snapshot for RedbSnapshot {
 const CLOSING: Duration = Duration::from_secs(3);
 const CACHE_BYTES: usize = 1 << 30;
 
-pub fn open_database(path: &Path) -> Result<Database, StorageError> {
+pub fn open_database(path: &Path, trouble: &Trouble) -> Result<Database, StorageError> {
     let known = [RECORDS.name()];
-    let database = open_tables(path, &known, CACHE_BYTES)?;
+    let database = open_tables(path, &known, CACHE_BYTES, trouble)?;
     let transaction = database.begin_read().map_err(database_error)?;
     let is_new = transaction.list_tables().map_err(database_error)?.next().is_none();
     drop(transaction);
@@ -357,18 +360,21 @@ pub fn open_tables(
     path: &Path,
     known: &[&str],
     cache_bytes: usize,
+    trouble: &Trouble,
 ) -> Result<Database, StorageError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    make_dir(parent)?;
     let database = wait_for_store(CLOSING, || {
-        Database::builder().set_cache_size(cache_bytes).create(path).map_err(|error| match error {
+        let file = WatchedFile::open(path, trouble.clone())?;
+        let opened = Database::builder().set_cache_size(cache_bytes).create_with_backend(file);
+        opened.map_err(|error| match error {
             redb::DatabaseError::DatabaseAlreadyOpen => {
                 StorageError::StoreBusy(path.display().to_string())
             }
             other => database_error(other),
         })
     })?;
+    sync_dir(parent)?;
     let existing: Vec<String> = database
         .begin_read()
         .map_err(database_error)?
@@ -424,11 +430,13 @@ pub struct RedbStore {
     submissions: Option<mpsc::Sender<Submission>>,
     writer: Option<JoinHandle<()>>,
     revisions: watch::Receiver<u64>,
+    trouble: Trouble,
 }
 
 impl RedbStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let database = std::sync::Arc::new(open_database(path.as_ref())?);
+        let trouble = Trouble::default();
+        let database = std::sync::Arc::new(open_database(path.as_ref(), &trouble)?);
         let (announce, revisions) = watch::channel(snapshot_of(&database)?.revision_for("")?);
         let (submissions, inbox) = mpsc::channel();
         let writer_database = std::sync::Arc::clone(&database);
@@ -440,6 +448,7 @@ impl RedbStore {
             submissions: Some(submissions),
             writer: Some(writer),
             revisions,
+            trouble,
         })
     }
 }
@@ -501,6 +510,10 @@ impl MetaStore for RedbStore {
 
     fn revisions(&self) -> watch::Receiver<u64> {
         self.revisions.clone()
+    }
+
+    fn trouble(&self) -> Option<String> {
+        self.trouble.seen()
     }
 }
 

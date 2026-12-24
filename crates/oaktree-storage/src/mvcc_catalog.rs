@@ -103,6 +103,10 @@ impl MvccCatalog {
         }
     }
 
+    pub fn trouble(&self) -> Option<String> {
+        self.store.trouble()
+    }
+
     pub fn begin(&self) -> Result<Transaction, StorageError> {
         Ok(Transaction::new(self.store.snapshot()?))
     }

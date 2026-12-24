@@ -10,7 +10,7 @@ use crate::views::Lent;
 use crate::wire::{Ask, Founded, HeldShard, ImageFrame, Member, Reply, Status};
 use oaktree_crypto::LinkKey;
 use oaktree_storage::placement::{SHARED, Shard, Shards};
-use oaktree_storage::{SegmentCas, StorageError, write_file_atomic};
+use oaktree_storage::{SegmentCas, StorageError, make_dir, write_file_atomic};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
@@ -143,7 +143,7 @@ async fn announce(addresses: &[String], links: &Links, own: &Member) -> Result<F
 
 impl Cluster {
     pub async fn start(config: ClusterConfig, key: LinkKey) -> Result<Arc<Self>, StorageError> {
-        std::fs::create_dir_all(config.dir.join("shards"))?;
+        make_dir(&config.dir.join("shards"))?;
         for entry in std::fs::read_dir(config.dir.join("shards"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|kind| kind == "incoming") {
@@ -293,6 +293,12 @@ impl Cluster {
                 .collect(),
             objects: self.blobs().map(|cas| cas.object_count()),
         })
+    }
+
+    pub fn trouble(&self) -> Option<String> {
+        self.logs
+            .trouble()
+            .or_else(|| self.replicas().iter().find_map(|replica| replica.state.trouble()))
     }
 
     pub fn shards(&self) -> Shards {

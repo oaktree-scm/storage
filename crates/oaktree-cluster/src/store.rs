@@ -392,4 +392,8 @@ impl MetaStore for ClusterStore {
     fn revisions(&self) -> watch::Receiver<u64> {
         self.0.revisions()
     }
+
+    fn trouble(&self) -> Option<String> {
+        self.0.trouble()
+    }
 }

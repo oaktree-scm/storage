@@ -9,6 +9,7 @@ pub mod scrub;
 pub mod segment_cas;
 pub mod source;
 pub mod transaction;
+mod trouble;
 
 pub use meta_store::{
     Append, Commit, Committed, Guard, MetaStore, RecordPage, RedbStore, Snapshot, Versioned,
@@ -21,12 +22,13 @@ pub use transaction::{
     AppendIndex, DERIVED, LARGEST_PAGE, Transaction, derived_subject, event_stream, parse_object_id,
 };
 pub use segment_cas::{
-    DamagedRange, IntegrityReport, LOCK_FILE, ObjectKind, RawCasWireFrame, RecoveryReport, SegmentCas,
-    SegmentCasConfig, StoredObject, encode_blob, exclusive_lock, free_space, sync_dir, write_file_atomic, write_private_file,
+    DamagedRange, IntegrityReport, LOCK_FILE, SYNC_EACH_BELOW, ObjectKind, RawCasWireFrame, RecoveryReport, SegmentCas,
+    SegmentCasConfig, StoredObject, encode_blob, exclusive_lock, free_space, make_dir, make_private_dir, sync_all_within, sync_dir, sync_dirs, write_file_atomic, write_private_file,
 };
 pub use collect::Collected;
 pub use scrub::HealthReport;
 pub use source::{Copies, ObjectSource, Past, Position, Upstream};
+pub use trouble::{Trouble, see_what_is_on_disk};
 
 fn or_nothing(id: &Option<oaktree_crypto::ObjectId>) -> String {
     id.map_or_else(|| "nothing".to_string(), |id| id.to_string())

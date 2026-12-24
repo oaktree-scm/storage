@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use crate::StorageError;
 use crate::room::{Room, is_blank};
 use crate::scrub::Health;
 use crate::source::{Copies, Upstream};
+use crate::trouble::{Trouble, see_what_is_on_disk};
 use crate::pack_format::{
     FRAME_HEADER_BYTES, FrameHeader, INDEX_RECORD_BYTES, IndexRecord, IndexSlot,
     decode_index_prefix, encode_frame_header, encode_index_record, parse_frame_header, scan_pack,
@@ -24,6 +25,7 @@ const FORMAT_TAG: &str = "oak-pack-2\n";
 pub const LOCK_FILE: &str = "LOCK";
 const QUARANTINE_DIR: &str = "quarantine";
 const FIRST_SEGMENT: u32 = 1;
+pub const SYNC_EACH_BELOW: usize = 64;
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
 type EncodedObject = (ObjectId, ObjectKind, u32, Vec<u8>, bool);
@@ -218,7 +220,6 @@ struct WriteState {
     appended: u64,
     unpublished: Vec<(ObjectId, IndexEntry)>,
     publishing: Vec<(ObjectId, IndexEntry)>,
-    failed: Option<String>,
 }
 
 #[derive(Default)]
@@ -248,6 +249,8 @@ pub struct SegmentCas {
     shards: Vec<AlignedIndexShard>,
     packs: RwLock<HashMap<u32, Arc<File>>>,
     writer: Mutex<WriteState>,
+    trouble: Trouble,
+    syncing: Mutex<()>,
     durable: Mutex<Durable>,
     synced: Condvar,
     recovery: RecoveryReport,
@@ -262,7 +265,7 @@ pub struct SegmentCas {
 impl SegmentCas {
     pub fn open(root: impl AsRef<Path>, mut config: SegmentCasConfig) -> Result<Self, StorageError> {
         let root_path = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root_path)?;
+        make_dir(&root_path)?;
         config.shard_count = config.shard_count.next_power_of_two().clamp(4, 1024);
         let shard_mask = config.shard_count - 1;
         let lock = exclusive_lock(&root_path, Duration::from_millis(config.lock_wait_ms))?;
@@ -312,8 +315,9 @@ impl SegmentCas {
                 appended: 0,
                 unpublished: Vec::new(),
                 publishing: Vec::new(),
-                failed: None,
             }),
+            trouble: Trouble::default(),
+            syncing: Mutex::default(),
             durable: Mutex::default(),
             synced: Condvar::new(),
             recovery,
@@ -324,6 +328,10 @@ impl SegmentCas {
             collecting: Mutex::default(),
             _lock: lock,
         })
+    }
+
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.seen()
     }
 
     pub fn root(&self) -> &Path {
@@ -830,15 +838,17 @@ impl SegmentCas {
         }
     }
 
+    fn still_works(&self) -> Result<(), StorageError> {
+        self.trouble.seen().map_or(Ok(()), |reason| Err(StorageError::StoreUnavailable(reason)))
+    }
+
     pub(crate) fn append_frames(
         &self,
         batch: &[EncodedObject],
         is_wanted: impl Fn(&ObjectId) -> bool,
     ) -> Result<Option<u64>, StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = &writer.failed {
-            return Err(StorageError::StoreUnavailable(reason.clone()));
-        }
+        self.still_works()?;
         if writer.segment.pack_len >= self.config.max_segment_bytes {
             self.rotate_segment(&mut writer)?;
         }
@@ -911,19 +921,14 @@ impl SegmentCas {
 
     pub(crate) fn start_publishing(&self) -> Result<(u64, Arc<File>), StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = &writer.failed {
-            return Err(StorageError::StoreUnavailable(reason.clone()));
-        }
+        self.still_works()?;
         writer.publishing = std::mem::take(&mut writer.unpublished);
         Ok((writer.appended, Arc::clone(&writer.segment.pack)))
     }
 
     pub(crate) fn finish_publishing(&self, synced: Result<(), String>) -> Result<(), StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(reason) = synced {
-            writer.failed = Some(reason.clone());
-            return Err(StorageError::StoreUnavailable(reason));
-        }
+        synced.map_err(StorageError::StoreUnavailable)?;
         let ready = std::mem::take(&mut writer.publishing);
         self.publish(&mut writer, &ready);
         Ok(())
@@ -933,8 +938,15 @@ impl SegmentCas {
         if !self.config.sync_writes {
             return Ok(());
         }
-        pack.sync_data()
-            .map_err(|e| format!("disk sync failed, reopen the store to recover: {e}"))
+        let _one_at_a_time = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = self.trouble.seen() {
+            return Err(reason);
+        }
+        pack.sync_data().map_err(|error| {
+            let reason = format!("syncing {}: {error}", self.root.display());
+            self.trouble.note(&reason);
+            reason
+        })
     }
 
     fn publish(&self, writer: &mut WriteState, ready: &[(ObjectId, IndexEntry)]) {
@@ -1053,7 +1065,7 @@ impl SegmentCas {
             .map_err(|e| format!("a full pack could not be closed: {e}"))
             .and_then(|()| self.sync_pack(pack));
         if let Err(reason) = closed {
-            writer.failed = Some(reason.clone());
+            self.trouble.note(&reason);
             return Err(StorageError::StoreUnavailable(reason));
         }
         let ready = std::mem::take(&mut writer.unpublished);
@@ -1177,6 +1189,59 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StorageError
     sync_dir(parent)
 }
 
+pub fn make_dir(path: &Path) -> std::io::Result<()> {
+    make_dir_for(path, 0o777)
+}
+
+pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    make_dir_for(path, 0o700)
+}
+
+fn make_dir_for(path: &Path, mode: u32) -> std::io::Result<()> {
+    let above = match path.parent() {
+        Some(above) if above.as_os_str().is_empty() => Path::new("."),
+        Some(above) => above,
+        None => return Ok(()),
+    };
+    if path.is_dir() {
+        if let Err(error) = File::open(above).and_then(|above| above.sync_all()) {
+            tracing::debug!(%error, above = %above.display(), "could not sync the folder above");
+        }
+        return Ok(());
+    }
+    make_dir_for(above, mode)?;
+    match DirBuilder::new().mode(mode).create(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    File::open(above)?.sync_all()
+}
+
+pub fn sync_all_within(root: &Path) -> Result<(), StorageError> {
+    Ok(rustix::fs::syncfs(File::open(root)?).map_err(std::io::Error::from)?)
+}
+
+pub fn sync_dirs<'a>(
+    root: &Path,
+    changed: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), StorageError> {
+    let all: BTreeSet<&Path> = changed
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .filter(|dir| dir.starts_with(root))
+        .collect();
+    if all.len() >= SYNC_EACH_BELOW {
+        return sync_all_within(root);
+    }
+    for dir in all {
+        match sync_dir(dir) {
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            synced => synced?,
+        }
+    }
+    Ok(())
+}
+
 pub fn sync_dir(path: &Path) -> Result<(), StorageError> {
     Ok(File::open(path)?.sync_all()?)
 }
@@ -1211,6 +1276,10 @@ fn open_segment(
     options.create(true).read(true).write(true).truncate(false);
     let pack = options.open(segment_path(root, number, "oakpack"))?;
     let mut index = options.open(segment_path(root, number, "oakidx"))?;
+    if config.sync_writes {
+        see_what_is_on_disk(&pack)?;
+        see_what_is_on_disk(&index)?;
+    }
     let pack_len = pack.metadata()?.len();
     if pack_len == 0 {
         Room::after(0, config.room_bytes).prepare(&pack);
@@ -1297,7 +1366,7 @@ fn quarantine_tail(
     end: u64,
 ) -> Result<PathBuf, StorageError> {
     let dir = root.join(QUARANTINE_DIR);
-    fs::create_dir_all(&dir)?;
+    make_dir(&dir)?;
     let mut attempt = 0u32;
     let (path, mut out) = loop {
         let path = dir.join(format!("seg_{number:08}_at_{start:016x}_{attempt}.bin"));

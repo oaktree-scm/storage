@@ -1,7 +1,7 @@
 use crate::replica::unavailable;
 use oaktree_storage::placement::Shard;
 use oaktree_storage::room::{Room, is_blank};
-use oaktree_storage::{StorageError, exclusive_lock, sync_dir, write_file_atomic};
+use oaktree_storage::{StorageError, Trouble, exclusive_lock, make_dir, see_what_is_on_disk, sync_dir, write_file_atomic};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -82,13 +82,13 @@ struct Writer {
     leaving: Vec<(Shard, u64)>,
     leaving_part: u32,
     room: Room,
-    failed: Option<String>,
 }
 
 pub struct Journal {
     dir: PathBuf,
     sizes: Sizes,
     writer: Mutex<Writer>,
+    trouble: Trouble,
     unsaved: Mutex<BTreeMap<(Shard, u8), Vec<u8>>>,
     index: RwLock<Index>,
     salt: Salt,
@@ -314,8 +314,9 @@ fn has_later_group(salt: Salt, raw: &[u8], sequence: u64) -> bool {
 
 impl Journal {
     pub fn open(dir: &Path, sizes: Sizes) -> Result<Self, StorageError> {
-        std::fs::create_dir_all(dir)?;
+        make_dir(dir)?;
         let lock = exclusive_lock(dir, CLOSING)?;
+        sync_dir(dir)?;
         let salt = open_format(dir)?;
         let mut index = Index::default();
         let mut next = None;
@@ -340,8 +341,8 @@ impl Journal {
                 leaving: Vec::new(),
                 leaving_part: 0,
                 room,
-                failed: None,
             }),
+            trouble: Trouble::default(),
             unsaved: Mutex::default(),
             index: RwLock::new(index),
             salt,
@@ -443,14 +444,18 @@ impl Journal {
         self.unsaved().insert((shard, kind), fact);
     }
 
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.seen()
+    }
+
     pub fn write(&self, records: Vec<Record>) -> Result<(), StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = &writer.failed {
-            return Err(StorageError::StoreUnavailable(reason.clone()));
+        if let Some(reason) = self.trouble.seen() {
+            return Err(StorageError::StoreUnavailable(reason));
         }
         let outcome = self.write_group(&mut writer, records);
         if let Err(error) = &outcome {
-            writer.failed = Some(format!("the log can't be written: {error}"));
+            self.trouble.note(format_args!("writing {}: {error}", self.dir.display()));
         }
         outcome
     }
@@ -572,10 +577,7 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        let has_failed = {
-            let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.failed.is_some()
-        };
+        let has_failed = self.trouble.seen().is_some();
         let has_unsaved = !self.unsaved().is_empty();
         if has_unsaved && !has_failed && let Err(error) = self.write(Vec::new()) {
             tracing::warn!(%error, "the last facts were not saved");
@@ -601,6 +603,7 @@ fn load(
 ) -> Result<u64, StorageError> {
     let path = part_path(dir, number);
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    see_what_is_on_disk(&file)?;
     let mut raw = vec![0; usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?];
     file.read_exact_at(&mut raw, 0)?;
     let file = Arc::new(file);
