@@ -78,6 +78,7 @@ pub enum Ask {
     Status,
     MayLead(Shard),
     Confirm(Shard, NodeId, VoteOf<Oak>),
+    Moved(Member),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

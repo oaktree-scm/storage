@@ -1,5 +1,6 @@
 mod support;
 
+use oaktree_cluster::wire::{Ask, Member, Reply};
 use oaktree_crypto::ObjectId;
 use oaktree_storage::placement::SHARED;
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
@@ -619,4 +620,102 @@ async fn a_damaged_copy_is_replaced_from_another_node() -> Tested {
     assert_eq!((report.healed, report.damaged), (1, 0), "{report:?}");
     assert!(cas.check_integrity().is_intact());
     all_there(&net, 1, &ids).await
+}
+
+async fn put_shared(net: &Net, at: usize, name: &'static str) -> Tested {
+    let catalog = net.catalog(at)?;
+    blocking(move || catalog.transact(|tx| tx.put("sys.test", name, &name))).await??;
+    Ok(())
+}
+
+async fn has_shared(net: &Net, at: usize, name: &'static str) -> Tested<bool> {
+    let catalog = net.catalog(at)?;
+    let found = blocking(move || catalog.look(|tx| tx.get::<String>("sys.test", name))).await??;
+    Ok(found.is_some_and(|found| found == name))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_in_the_place_of_another_never_counts_as_both() -> Tested {
+    trace();
+    let alone = Duration::from_secs(6);
+    let mut net = Net::start(3, 2).await?;
+    net.settle().await?;
+    net.stop(0).await;
+    put_shared(&net, 1, "accepted").await?;
+    net.stop(1).await;
+    net.cut_off(&[2]);
+    net.heal_after(alone);
+    let began = Instant::now();
+    net.wake_in_the_place_of(0, 1).await?;
+    assert!(began.elapsed() >= alone, "it was a majority by itself");
+    assert!(has_shared(&net, 0, "accepted").await?, "it forgot what was accepted without it");
+    assert!(has_shared(&net, 2, "accepted").await?);
+    net.wake_elsewhere(1).await?;
+    net.settle().await?;
+    assert!(has_shared(&net, 1, "accepted").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_comes_back_after_a_wrong_address_was_written_down() -> Tested {
+    trace();
+    let mut net = Net::start(3, 2).await?;
+    net.settle().await?;
+    let own = net.node(0)?.own().clone();
+    net.stop(0).await;
+    let wrong = Member { id: own.id, address: "127.0.0.1:1".to_string() };
+    assert!(matches!(net.ask(1, Ask::Moved(wrong.clone())).await?, Reply::Done));
+    let watcher = net.node(1)?;
+    let listed = |address: &str| {
+        let layout = watcher.layout().ok();
+        layout.and_then(|all| Some(all.nodes.get(&own.id)?.member.address == address)) == Some(true)
+    };
+    eventually("the wrong address to be written down", || listed(&wrong.address)).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    put_shared(&net, 1, "meanwhile").await?;
+    net.wake(0).await?;
+    assert!(has_shared(&net, 0, "meanwhile").await?);
+    eventually("the right address to be written down", || listed(&own.address)).await?;
+    net.stop(2).await;
+    put_shared(&net, 0, "after").await?;
+    assert!(has_shared(&net, 1, "after").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_node_and_one_other_are_enough_to_go_on() -> Tested {
+    trace();
+    let mut net = Net::start(3, 2).await?;
+    net.settle().await?;
+    net.stop(1).await;
+    put_shared(&net, 0, "without it").await?;
+    net.stop(0).await;
+    net.wake_elsewhere(1).await?;
+    assert!(has_shared(&net, 1, "without it").await?);
+    put_shared(&net, 1, "with two").await?;
+    assert!(has_shared(&net, 2, "with two").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_the_leader_cannot_reach_still_gets_its_work_done() -> Tested {
+    trace();
+    let net = Net::start(3, 2).await?;
+    net.settle().await?;
+    let leader = net.leader(SHARED).ok_or("no leader")?;
+    let cut = (leader + 1) % 3;
+    net.cut_between(leader, cut, false);
+    put_shared(&net, leader, "unseen").await?;
+    let began = Instant::now();
+    let catalog = net.catalog(cut)?;
+    blocking(move || {
+        catalog.transact(|tx| -> Result<(), StorageError> {
+            let seen: Option<String> = tx.get("sys.test", "unseen")?;
+            assert_eq!(seen.as_deref(), Some("unseen"));
+            tx.put("repo.test", "r1/x", &1u32)
+        })
+    })
+    .await??;
+    assert!(began.elapsed() < Duration::from_secs(4), "it took {:?}", began.elapsed());
+    Ok(())
 }

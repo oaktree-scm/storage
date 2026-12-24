@@ -12,10 +12,11 @@ use oaktree_crypto::LinkKey;
 use oaktree_storage::placement::{SHARED, Shard, Shards};
 use oaktree_storage::{SegmentCas, StorageError, write_file_atomic};
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
 use openraft::storage::Snapshot;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 const PATIENCE: Duration = Duration::from_secs(15);
 const TIME_TO_ANSWER: Duration = Duration::from_secs(10);
+const TIME_TO_TELL: Duration = Duration::from_secs(3);
 const SLOW_ANSWER: Duration = Duration::from_millis(500);
 const NAMED_BUT_SLOW: Duration = Duration::from_secs(1);
 const TIME_TO_HAND_OVER: Duration = Duration::from_secs(3);
@@ -104,6 +106,11 @@ fn read_identity(config: &ClusterConfig) -> Result<Option<Identity>, StorageErro
     }
 }
 
+pub(crate) async fn caught_up(held: Arc<Replica>, since: Instant) -> Option<Arc<Replica>> {
+    let caught_up = tokio::time::timeout(SLOW_ANSWER, held.catch_up(since)).await;
+    matches!(caught_up, Ok(Ok(()))).then_some(held)
+}
+
 async fn join(
     config: &ClusterConfig,
     links: &Links,
@@ -125,7 +132,7 @@ async fn announce(addresses: &[String], links: &Links, own: &Member) -> Result<F
     let mut last = "no address to join was given".to_string();
     for address in addresses {
         let ask = Ask::Join(own.clone());
-        match links.ask(address, Lane::Quick, &ask, PATIENCE * 2).await {
+        match links.ask(address.as_str(), Lane::Quick, &ask, PATIENCE * 2).await {
             Ok(Reply::Joined(founded)) => return Ok(founded),
             Ok(other) => last = format!("{address}: {other:?}"),
             Err(error) => last = error.to_string(),
@@ -204,36 +211,51 @@ impl Cluster {
         save_identity(&cluster.config, &Identity { node, founded })?;
         cluster.find_the_others().await?;
         cluster.keep_tending();
-        if !cluster.is_listed_here(&cluster.layout()?) {
-            cluster.admit(cluster.own.clone()).await?;
+        if cluster.has_moved()? {
+            cluster.relocate(cluster.own.clone()).await?;
         }
         Ok(cluster)
     }
 
-    fn is_listed_here(&self, layout: &Layout) -> bool {
-        layout.nodes.get(&self.own.id).is_some_and(|node| node.member.address == self.own.address)
+    fn has_moved(&self) -> Result<bool, StorageError> {
+        let layout = self.layout()?;
+        let listed = layout.nodes.get(&self.own.id);
+        Ok(listed.is_some_and(|node| node.member.address != self.own.address))
+    }
+
+    async fn tell_where_it_is(&self) -> Result<(), StorageError> {
+        let layout = self.layout()?;
+        let known = layout.nodes.values().map(|node| &node.member);
+        let mut addresses: BTreeSet<&str> = known
+            .filter(|member| member.id != self.own.id)
+            .map(|member| member.address.as_str())
+            .chain(self.config.join.iter().map(String::as_str))
+            .collect();
+        addresses.remove(self.own.address.as_str());
+        let ask = Ask::Moved(self.own.clone());
+        let told = addresses.into_iter().map(|to| self.links.ask(to, Lane::Quick, &ask, TIME_TO_TELL));
+        for answer in join_all(told).await {
+            if !matches!(answer, Ok(Reply::Done)) {
+                tracing::debug!(?answer, "could not tell another node where this one is");
+            }
+        }
+        Ok(())
     }
 
     async fn find_the_others(&self) -> Result<(), StorageError> {
         let deadline = Instant::now() + TIME_TO_JOIN;
         let shared = self.replica(SHARED).ok_or_else(|| unavailable("no shared shard"))?;
+        let mut may_be_unknown = self.has_moved()?;
         loop {
-            let layout = self.layout()?;
-            if !self.is_listed_here(&layout) {
-                let others = layout.staying().filter(|member| member.id != self.own.id);
-                let mut addresses: Vec<String> = others.map(|member| member.address.clone()).collect();
-                addresses.extend(self.config.join.iter().cloned());
-                if !addresses.is_empty()
-                    && let Err(reason) = announce(&addresses, &self.links, &self.own).await
-                {
-                    tracing::warn!(reason, "could not tell the others where this node is now");
-                }
+            if may_be_unknown {
+                self.tell_where_it_is().await?;
             }
             match shared.catch_up(Instant::now()).await {
                 Ok(()) => return Ok(()),
                 Err(error) if Instant::now() > deadline => return Err(error),
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
+            may_be_unknown = true;
         }
     }
 
@@ -323,10 +345,7 @@ impl Cluster {
         if held.is_fresh(since) {
             return Ok(Some(held));
         }
-        self.wait(async move {
-            let caught_up = tokio::time::timeout(SLOW_ANSWER, held.catch_up(since)).await;
-            matches!(caught_up, Ok(Ok(()))).then_some(held)
-        })
+        self.wait(caught_up(held, since))
     }
 
     pub fn wait<T: Send + 'static>(
@@ -410,6 +429,9 @@ impl Cluster {
         }
         if let Ok(layout) = self.layout() {
             all.extend(layout.members(shard));
+        }
+        for member in &mut all {
+            *member = self.links.find(member);
         }
         let mut seen = Vec::new();
         all.retain(|member| {
@@ -736,6 +758,16 @@ impl Cluster {
                 Ok(Reply::Revision(now))
             }
             Ask::Join(member) => self.admit(member).await,
+            Ask::Moved(member) => {
+                self.links.hear_of(member.clone());
+                let own = Arc::clone(&self);
+                self.spawn(async move {
+                    if let Err(error) = own.relocate(member).await {
+                        tracing::debug!(%error, "could not write down where a node is");
+                    }
+                });
+                Ok(Reply::Done)
+            }
             Ask::Leave(node, lost) => self.dismiss(node, lost).await,
             Ask::Status => blocking(Box::new(move || Ok(Reply::Status(self.status()?)))).await,
             Ask::Have(_) | Ask::Keep(_) | Ask::Fetch(_) => {

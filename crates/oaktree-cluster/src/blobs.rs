@@ -144,7 +144,7 @@ impl PeerBlobs {
         ask: Ask,
         limit: Duration,
     ) -> Result<Reply, StorageError> {
-        match self.cluster.links().ask(&member.address, lane, &ask, limit).await {
+        match self.cluster.links().ask(&self.cluster.links().find(member), lane, &ask, limit).await {
             Ok(Reply::Failed(reason)) => Err(unavailable(reason)),
             Ok(reply) => Ok(reply),
             Err(error) => {

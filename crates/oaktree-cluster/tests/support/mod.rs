@@ -1,4 +1,6 @@
 use oaktree_cluster::command::NodeId;
+use oaktree_cluster::link::{Lane, Links};
+use oaktree_cluster::wire::{Ask, Reply};
 use oaktree_cluster::{Cluster, ClusterConfig, ClusterStore, Operator, PeerBlobs};
 use oaktree_crypto::{LinkKey, RootKey};
 use oaktree_storage::{MvccCatalog, SegmentCas, SegmentCasConfig};
@@ -109,6 +111,28 @@ impl Net {
         let address = door.local_addr()?.to_string();
         tokio::spawn(relay(door, self.network, at, listen, self.cuts.subscribe()));
         Ok((listen, address))
+    }
+
+    pub async fn wake_in_the_place_of(&mut self, at: usize, other: usize) -> Tested {
+        let config = &self.nodes[other].config;
+        let (listen, address) = (config.listen, config.address.clone());
+        let config = &mut self.nodes[at].config;
+        (config.listen, config.address) = (listen, address);
+        self.wake(at).await
+    }
+
+    pub fn heal_after(&self, time: Duration) {
+        let cuts = self.cuts.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            cuts.send_replace(Cuts::new());
+        });
+    }
+
+    pub async fn ask(&self, at: usize, ask: Ask) -> Tested<Reply> {
+        let links = Links::new(0, None, self.key.clone())?;
+        let address = self.nodes[at].config.listen.to_string();
+        Ok(links.ask(address.as_str(), Lane::Quick, &ask, Duration::from_secs(5)).await?)
     }
 
     pub async fn wake_elsewhere(&mut self, at: usize) -> Tested {

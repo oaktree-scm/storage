@@ -1,5 +1,5 @@
 use crate::command::{NodeId, decode, encode};
-use crate::wire::{Ask, ImageFrame, LARGEST_MESSAGE, Reply};
+use crate::wire::{Ask, ImageFrame, LARGEST_MESSAGE, Member, Reply};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::unfold;
 use http::{Method, Request, Response, StatusCode};
@@ -53,9 +53,35 @@ pub enum Lane {
     Bulk,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Whom<'a> {
+    address: &'a str,
+    id: Option<NodeId>,
+}
+
+impl<'a> From<&'a str> for Whom<'a> {
+    fn from(address: &'a str) -> Self {
+        Self { address, id: None }
+    }
+}
+
+impl<'a> From<&'a Member> for Whom<'a> {
+    fn from(member: &'a Member) -> Self {
+        Self {
+            address: &member.address,
+            id: Some(member.id),
+        }
+    }
+}
+
+struct News {
+    address: String,
+    is_trusted: bool,
+}
+
 #[derive(Default)]
 struct Line {
-    sender: Option<SendRequest<Outgoing>>,
+    sender: Option<(SendRequest<Outgoing>, NodeId)>,
     failed: Option<(Instant, String)>,
 }
 
@@ -68,6 +94,7 @@ pub struct Links {
     tls: TlsConnector,
     slots: Held<HashMap<(String, Lane), Slot>>,
     images: Semaphore,
+    news: Held<HashMap<NodeId, News>>,
 }
 
 async fn dial(from: Option<IpAddr>, to: SocketAddr) -> io::Result<TcpStream> {
@@ -130,10 +157,35 @@ impl Links {
             tls: TlsConnector::from(link_client_config()?),
             slots: Held::default(),
             images: Semaphore::new(IMAGES_AT_ONCE),
+            news: Held::default(),
         })
     }
 
-    async fn connect(&self, address: &str) -> Result<SendRequest<Outgoing>, Failure> {
+    pub fn hear_of(&self, member: Member) {
+        let news = News {
+            address: member.address,
+            is_trusted: true,
+        };
+        self.news.lock().unwrap_or_else(|e| e.into_inner()).insert(member.id, news);
+    }
+
+    pub fn find(&self, member: &Member) -> Member {
+        let news = self.news.lock().unwrap_or_else(|e| e.into_inner());
+        let heard = news.get(&member.id).filter(|news| news.is_trusted);
+        Member {
+            id: member.id,
+            address: heard.map_or_else(|| member.address.clone(), |news| news.address.clone()),
+        }
+    }
+
+    pub fn missed(&self, member: &Member) {
+        let mut news = self.news.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(heard) = news.get_mut(&member.id) {
+            heard.is_trusted = heard.address != member.address;
+        }
+    }
+
+    async fn connect(&self, address: &str) -> Result<(SendRequest<Outgoing>, NodeId), Failure> {
         let found = tokio::net::lookup_host(address).await?.collect();
         let tcp = first_to_answer(found, |to| dial(self.from, to))
             .await
@@ -158,7 +210,7 @@ impl Links {
             .handshake(TokioIo::new(stream))
             .await?;
         tokio::spawn(connection);
-        Ok(sender)
+        Ok((sender, node))
     }
 
     fn slot(&self, address: &str, lane: Lane) -> Slot {
@@ -166,11 +218,23 @@ impl Links {
         Arc::clone(slots.entry((address.to_string(), lane)).or_default())
     }
 
-    async fn open(&self, address: &str, lane: Lane) -> Result<SendRequest<Outgoing>, Failure> {
+    async fn open(&self, whom: Whom<'_>, lane: Lane) -> Result<SendRequest<Outgoing>, Failure> {
+        let (sender, node) = self.open_any(whom.address, lane).await?;
+        if whom.id.is_some_and(|wanted| wanted != node) {
+            return Err(format!("node {node} is there now").into());
+        }
+        Ok(sender)
+    }
+
+    async fn open_any(
+        &self,
+        address: &str,
+        lane: Lane,
+    ) -> Result<(SendRequest<Outgoing>, NodeId), Failure> {
         let slot = self.slot(address, lane);
         let asked = Instant::now();
         let mut line = slot.lock().await;
-        if let Some(sender) = line.sender.as_ref().filter(|sender| !sender.is_closed()) {
+        if let Some(sender) = line.sender.as_ref().filter(|(sender, _)| !sender.is_closed()) {
             return Ok(sender.clone());
         }
         if let Some((_, reason)) = line.failed.as_ref().filter(|(at, _)| *at > asked) {
@@ -195,12 +259,12 @@ impl Links {
 
     async fn send(
         &self,
-        address: &str,
+        whom: Whom<'_>,
         lane: Lane,
         path: &str,
         body: Outgoing,
     ) -> Result<Reply, Failure> {
-        let mut sender = self.open(address, lane).await?;
+        let mut sender = self.open(whom, lane).await?;
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("https://cluster.invalid{path}"))
@@ -214,17 +278,18 @@ impl Links {
 
     pub async fn ask(
         &self,
-        address: &str,
+        whom: impl Into<Whom<'_>>,
         lane: Lane,
         ask: &Ask,
         limit: Duration,
     ) -> Result<Reply, LinkError> {
+        let whom = whom.into();
         let failed = |reason: String| LinkError {
-            address: address.to_string(),
+            address: whom.address.to_string(),
             reason,
         };
         let body = whole(encode(ask).map_err(|e| failed(e.to_string()))?);
-        timeout(limit, self.send(address, lane, ASK, body))
+        timeout(limit, self.send(whom, lane, ASK, body))
             .await
             .map_err(|_| failed("it took too long".to_string()))?
             .map_err(|e| failed(e.to_string()))
@@ -232,11 +297,11 @@ impl Links {
 
     pub async fn send_image(
         &self,
-        address: &str,
+        to: &Member,
         frames: mpsc::Receiver<Result<ImageFrame, String>>,
     ) -> Result<Reply, LinkError> {
         let failed = |reason: String| LinkError {
-            address: address.to_string(),
+            address: to.address.clone(),
             reason,
         };
         let _turn = self.images.acquire().await.map_err(|e| failed(e.to_string()))?;
@@ -253,7 +318,7 @@ impl Links {
             Some((part, frames))
         });
         let body = BodyExt::boxed(StreamBody::new(parts));
-        timeout(TIME_FOR_IMAGE, self.send(address, Lane::Bulk, IMAGE, body))
+        timeout(TIME_FOR_IMAGE, self.send(to.into(), Lane::Bulk, IMAGE, body))
             .await
             .map_err(|_| failed("it took too long".to_string()))?
             .map_err(|e| failed(e.to_string()))

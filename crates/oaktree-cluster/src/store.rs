@@ -1,5 +1,5 @@
 use crate::command::{Answer, Command, TxId};
-use crate::node::Cluster;
+use crate::node::{Cluster, caught_up};
 use crate::replica::unavailable;
 use crate::views::ClusterView;
 use crate::wire::{Ask, Reply};
@@ -75,7 +75,7 @@ impl Cluster {
 
     async fn check(self: &Arc<Self>, shard: Shard, guards: Vec<Guard>) -> Result<(), StorageError> {
         if let Some(held) = self.replica(shard).filter(|held| held.is_staying())
-            && held.catch_up(Instant::now()).await.is_ok()
+            && let Some(held) = caught_up(held, Instant::now()).await
         {
             return tokio::task::spawn_blocking(move || held.state.view()?.check(&guards))
                 .await

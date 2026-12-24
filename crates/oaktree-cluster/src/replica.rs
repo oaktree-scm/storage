@@ -232,11 +232,12 @@ impl Replica {
             let Some(to) = leader.take().filter(|to| to.id != self.own) else {
                 return Err(format!("shard {} has no leader right now", self.shard));
             };
+            let to = self.links.find(&to);
             let ask = match vote.take() {
                 Some(vote) => Ask::Confirm(self.shard, self.own, vote),
                 None => Ask::Barrier(self.shard),
             };
-            let reply = match self.links.ask(&to.address, Lane::Quick, &ask, TIME_FOR_BARRIER).await {
+            let reply = match self.links.ask(&to, Lane::Quick, &ask, TIME_FOR_BARRIER).await {
                 Ok(reply) => reply,
                 Err(error) if matches!(ask, Ask::Confirm(..)) => {
                     last = error.to_string();
@@ -300,7 +301,7 @@ impl Replica {
             return Ok(false);
         }
         let ask = Ask::MayLead(self.shard);
-        let answer = self.links.ask(&to.address, Lane::Quick, &ask, ANSWERED_LATELY).await;
+        let answer = self.links.ask(to, Lane::Quick, &ask, ANSWERED_LATELY).await;
         if !matches!(answer, Ok(Reply::Done)) {
             return Ok(false);
         }

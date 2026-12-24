@@ -198,6 +198,21 @@ impl Cluster {
         Ok(Reply::Joined(self.founded().clone()))
     }
 
+    pub(crate) async fn relocate(self: &Arc<Self>, member: Member) -> Result<(), StorageError> {
+        self.change(move |tx| {
+            let place = node_place(member.id);
+            let mut record: NodeRecord = tx
+                .get(SPACE, &place)?
+                .ok_or_else(|| unavailable("that node was removed from the cluster"))?;
+            if record.member != member {
+                record.member = member.clone();
+                tx.put(SPACE, &place, &record)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn announce_settled(self: &Arc<Self>, epoch: u64) -> Result<(), StorageError> {
         let place = node_place(self.own().id);
         self.change(move |tx| {

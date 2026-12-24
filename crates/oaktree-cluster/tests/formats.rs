@@ -67,6 +67,7 @@ fn what_nodes_tell_each_other_keeps_its_format() -> Result<(), StorageError> {
         Ask::Status,
         Ask::MayLead(3),
         Ask::Confirm(3, 7, VoteOf::<Oak>::new_committed(4, 2)),
+        Ask::Moved(member.clone()),
     ];
     marks.extend(asks.iter().map(mark).collect::<Result<Vec<_>, _>>()?);
     let replies = [

@@ -1,7 +1,7 @@
 use crate::command::{NodeId, Oak};
-use crate::link::{Lane, LinkError, Links};
+use crate::link::{Lane, Links};
 use crate::state::{Image, send_image};
-use crate::wire::{Ask, ImageFrame, Reply};
+use crate::wire::{Ask, ImageFrame, Member, Reply};
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::Shard;
 use openraft::BasicNode;
@@ -26,17 +26,34 @@ pub struct Peers {
 pub struct Peer {
     links: Arc<Links>,
     shard: Shard,
-    address: String,
+    known: Member,
+}
+
+struct Trip<'a> {
+    links: &'a Links,
+    to: Member,
+    has_arrived: bool,
+}
+
+impl Drop for Trip<'_> {
+    fn drop(&mut self) {
+        if !self.has_arrived {
+            self.links.missed(&self.to);
+        }
+    }
 }
 
 impl RaftNetworkFactory<Oak> for Peers {
     type Network = Peer;
 
-    async fn new_client(&mut self, _: NodeId, node: &BasicNode) -> Peer {
+    async fn new_client(&mut self, id: NodeId, node: &BasicNode) -> Peer {
         Peer {
             links: Arc::clone(&self.links),
             shard: self.shard,
-            address: node.addr.clone(),
+            known: Member {
+                id,
+                address: node.addr.clone(),
+            },
         }
     }
 }
@@ -50,11 +67,19 @@ fn odd(reply: &Reply) -> RPCError<Oak> {
 }
 
 impl Peer {
+    fn set_out(&self) -> Trip<'_> {
+        Trip {
+            links: &self.links,
+            to: self.links.find(&self.known),
+            has_arrived: false,
+        }
+    }
+
     async fn ask(&self, ask: Ask, option: &RPCOption) -> Result<Reply, RPCError<Oak>> {
-        self.links
-            .ask(&self.address, Lane::Quick, &ask, option.hard_ttl())
-            .await
-            .map_err(|error: LinkError| unreachable(&error))
+        let mut trip = self.set_out();
+        let reply = self.links.ask(&trip.to, Lane::Quick, &ask, option.hard_ttl()).await;
+        trip.has_arrived = reply.is_ok();
+        reply.map_err(|error| unreachable(&error))
     }
 }
 
@@ -142,11 +167,14 @@ impl RaftNetworkV2<Oak> for Peer {
                 drop(out.blocking_send(Err(error.to_string())));
             }
         });
-        let sent = self.links.send_image(&self.address, frames);
+        let mut trip = self.set_out();
+        let to = trip.to.clone();
+        let sent = self.links.send_image(&to, frames);
         let reply = tokio::select! {
             closed = cancel => return Err(StreamingError::Closed(closed)),
             reply = sent => reply.map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
         };
+        trip.has_arrived = true;
         match reply {
             Reply::Installed(response) => Ok(response),
             other => {
