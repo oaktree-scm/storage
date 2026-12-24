@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use oaktree_core::{BlobDescriptor, Changeset, ChunkerParams, FastCdcChunker};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
@@ -25,8 +25,6 @@ const QUARANTINE_DIR: &str = "quarantine";
 const FIRST_SEGMENT: u32 = 1;
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
-type EncodedPayload = (Vec<u8>, bool);
-type PreparedBatchItem = (ObjectId, ObjectKind, u32, Option<EncodedPayload>);
 type EncodedObject = (ObjectId, ObjectKind, u32, Vec<u8>, bool);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +216,26 @@ struct WriteState {
     failed: Option<String>,
 }
 
+#[derive(Default)]
+struct Durable {
+    up_to: u64,
+    is_syncing: bool,
+}
+
+struct SyncTurn<'a> {
+    cas: &'a SegmentCas,
+    covered: u64,
+}
+
+impl Drop for SyncTurn<'_> {
+    fn drop(&mut self) {
+        let mut durable = self.cas.durable.lock().unwrap_or_else(|e| e.into_inner());
+        durable.up_to = durable.up_to.max(self.covered);
+        durable.is_syncing = false;
+        self.cas.synced.notify_all();
+    }
+}
+
 pub struct SegmentCas {
     root: PathBuf,
     config: SegmentCasConfig,
@@ -225,7 +243,8 @@ pub struct SegmentCas {
     shards: Vec<AlignedIndexShard>,
     packs: RwLock<HashMap<u32, Arc<File>>>,
     writer: Mutex<WriteState>,
-    durable: Mutex<u64>,
+    durable: Mutex<Durable>,
+    synced: Condvar,
     recovery: RecoveryReport,
     upstream: Upstream,
     copies: OnceLock<Arc<dyn Copies>>,
@@ -241,7 +260,7 @@ impl SegmentCas {
         fs::create_dir_all(&root_path)?;
         config.shard_count = config.shard_count.next_power_of_two().clamp(4, 1024);
         let shard_mask = config.shard_count - 1;
-        let lock = acquire_exclusive_lock(&root_path, Duration::from_millis(config.lock_wait_ms))?;
+        let lock = exclusive_lock(&root_path, Duration::from_millis(config.lock_wait_ms))?;
         ensure_format(&root_path)?;
 
         let shards: Vec<AlignedIndexShard> = (0..config.shard_count)
@@ -289,7 +308,8 @@ impl SegmentCas {
                 unpublished: Vec::new(),
                 failed: None,
             }),
-            durable: Mutex::new(0),
+            durable: Mutex::default(),
+            synced: Condvar::new(),
             recovery,
             upstream: Upstream::default(),
             copies: OnceLock::new(),
@@ -439,36 +459,12 @@ impl SegmentCas {
         }
 
         let level = self.config.zstd_level;
-        let prepared: Result<Vec<PreparedBatchItem>, StorageError> =
-            if items.len() >= 4 {
-                items
-                    .par_iter()
-                    .map(|(kind, data)| {
-                        let id = hash_domain(kind.hash_domain(), data);
-                        if self.is_safe(&id) {
-                            Ok((id, *kind, data.len() as u32, None))
-                        } else {
-                            let enc = encode_payload(data, level)?;
-                            Ok((id, *kind, data.len() as u32, Some(enc)))
-                        }
-                    })
-                    .collect()
-            } else {
-                items
-                    .iter()
-                    .map(|(kind, data)| {
-                        let id = hash_domain(kind.hash_domain(), data);
-                        if self.is_safe(&id) {
-                            Ok((id, *kind, data.len() as u32, None))
-                        } else {
-                            let enc = encode_payload(data, level)?;
-                            Ok((id, *kind, data.len() as u32, Some(enc)))
-                        }
-                    })
-                    .collect()
-            };
-
-        let prepared = prepared?;
+        let size = items.iter().map(|(_, data)| data.len()).sum();
+        let prepared = spread(items, size, |(kind, data)| {
+            let id = hash_domain(kind.hash_domain(), data);
+            let encoded = if self.is_safe(&id) { None } else { Some(encode_payload(data, level)?) };
+            Ok((id, *kind, data.len() as u32, encoded))
+        })?;
         let mut ids = Vec::with_capacity(prepared.len());
         let mut to_commit = Vec::new();
         for (id, kind, raw_len, maybe_enc) in prepared {
@@ -765,52 +761,48 @@ impl SegmentCas {
         is_known: impl Fn(&ObjectId) -> bool + Sync,
     ) -> Result<Vec<EncodedObject>, StorageError> {
         let max_bytes = self.config.max_object_bytes;
-        let verified: Result<Vec<Option<EncodedObject>>, StorageError> =
-            frames
-                .par_iter()
-                .map(|f| {
-                    if f.raw_len as usize > max_bytes || f.payload.len() > max_bytes + 4096 {
-                        return Err(StorageError::SizeLimitExceeded {
-                            size: (f.raw_len as usize).max(f.payload.len()),
-                            max: max_bytes,
-                        });
-                    }
-                    let decoded = if f.compressed {
-                        decode_zstd_bounded(&f.payload, f.raw_len as usize)?
-                    } else {
-                        if f.payload.len() != f.raw_len as usize {
-                            return Err(StorageError::CorruptFrame(
-                                "uncompressed wire frame length mismatch".to_string(),
-                            ));
-                        }
-                        f.payload.clone()
-                    };
-                    if decoded.len() != f.raw_len as usize {
-                        return Err(StorageError::CorruptFrame(
-                            "wire frame length does not match its contents".to_string(),
-                        ));
-                    }
-                    let actual = hash_domain(f.kind.hash_domain(), &decoded);
-                    if !actual.ct_eq(&f.id) {
-                        return Err(StorageError::IntegrityMismatch {
-                            expected: f.id,
-                            actual,
-                        });
-                    }
-                    if is_known(&f.id) {
-                        return Ok(None);
-                    }
-                    Ok(Some((
-                        f.id,
-                        f.kind,
-                        f.raw_len,
-                        f.payload.clone(),
-                        f.compressed,
-                    )))
-                })
-                .collect();
-
-        Ok(verified?.into_iter().flatten().collect())
+        let size = frames.iter().map(|f| f.raw_len as usize).sum();
+        let verified = spread(frames, size, |f| {
+            if f.raw_len as usize > max_bytes || f.payload.len() > max_bytes + 4096 {
+                return Err(StorageError::SizeLimitExceeded {
+                    size: (f.raw_len as usize).max(f.payload.len()),
+                    max: max_bytes,
+                });
+            }
+            let decoded = if f.compressed {
+                decode_zstd_bounded(&f.payload, f.raw_len as usize)?
+            } else {
+                if f.payload.len() != f.raw_len as usize {
+                    return Err(StorageError::CorruptFrame(
+                        "uncompressed wire frame length mismatch".to_string(),
+                    ));
+                }
+                f.payload.clone()
+            };
+            if decoded.len() != f.raw_len as usize {
+                return Err(StorageError::CorruptFrame(
+                    "wire frame length does not match its contents".to_string(),
+                ));
+            }
+            let actual = hash_domain(f.kind.hash_domain(), &decoded);
+            if !actual.ct_eq(&f.id) {
+                return Err(StorageError::IntegrityMismatch {
+                    expected: f.id,
+                    actual,
+                });
+            }
+            if is_known(&f.id) {
+                return Ok(None);
+            }
+            Ok(Some((
+                f.id,
+                f.kind,
+                f.raw_len,
+                f.payload.clone(),
+                f.compressed,
+            )))
+        })?;
+        Ok(verified.into_iter().flatten().collect())
     }
 
     fn shard_for(&self, id: &ObjectId) -> &AlignedIndexShard {
@@ -829,7 +821,14 @@ impl SegmentCas {
                     payload: payload.clone(),
                 })
                 .collect();
-            copies.keep(&frames)?;
+            return std::thread::scope(|scope| {
+                let own = scope.spawn(|| self.store(batch));
+                let kept = copies.keep(&frames);
+                let stored = own.join().map_err(|_| {
+                    StorageError::StoreUnavailable("storing an object crashed".to_string())
+                })?;
+                kept.and(stored)
+            });
         }
         self.store(batch)
     }
@@ -905,10 +904,25 @@ impl SegmentCas {
     }
 
     fn make_durable(&self, ticket: u64) -> Result<(), StorageError> {
-        let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
-        if *durable >= ticket {
-            return Ok(());
-        }
+        let turn = {
+            let durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+            let mut durable = self
+                .synced
+                .wait_while(durable, |durable| durable.up_to < ticket && durable.is_syncing)
+                .unwrap_or_else(|e| e.into_inner());
+            if durable.up_to >= ticket {
+                return Ok(());
+            }
+            durable.is_syncing = true;
+            SyncTurn {
+                cas: self,
+                covered: 0,
+            }
+        };
+        self.sync_appended(turn)
+    }
+
+    fn sync_appended(&self, mut turn: SyncTurn<'_>) -> Result<(), StorageError> {
         let (covered, pack, ready) = {
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = &writer.failed {
@@ -927,7 +941,7 @@ impl SegmentCas {
             return Err(StorageError::StoreUnavailable(reason));
         }
         self.publish(&mut writer, &ready);
-        *durable = covered;
+        turn.covered = covered;
         Ok(())
     }
 
@@ -1070,7 +1084,7 @@ fn shard_index(id: &ObjectId, mask: usize) -> usize {
     prefix & mask
 }
 
-fn acquire_exclusive_lock(root: &Path, wait: Duration) -> Result<File, StorageError> {
+pub fn exclusive_lock(root: &Path, wait: Duration) -> Result<File, StorageError> {
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1304,6 +1318,20 @@ fn ensure_free_space(root: &Path, incoming: u64, reserve: u64) -> Result<(), Sto
         return Err(StorageError::InsufficientStorage { available, needed });
     }
     Ok(())
+}
+
+const WORTH_SPREADING: usize = 512 << 10;
+
+fn spread<T: Sync, R: Send>(
+    items: &[T],
+    size: usize,
+    work: impl Fn(&T) -> Result<R, StorageError> + Sync,
+) -> Result<Vec<R>, StorageError> {
+    if size < WORTH_SPREADING {
+        items.iter().map(work).collect()
+    } else {
+        items.par_iter().map(&work).collect()
+    }
 }
 
 fn decode_zstd_bounded(compressed: &[u8], expected_raw_len: usize) -> Result<Vec<u8>, StorageError> {

@@ -1,5 +1,6 @@
 pub mod blobs;
 pub mod command;
+pub mod journal;
 pub mod link;
 pub mod log;
 pub mod machine;
@@ -10,6 +11,7 @@ pub mod placement;
 pub mod replica;
 pub mod state;
 pub mod store;
+mod turns;
 pub mod views;
 pub mod wire;
 

@@ -131,9 +131,10 @@ fn nothing_counts_as_stored_until_a_copy_exists_and_damage_heals() -> Tested {
     assert!(cas.upstream().install(Arc::clone(&shelf) as Arc<dyn ObjectSource>));
     shelf.is_down.store(true, Ordering::Relaxed);
     assert!(cas.put(ObjectKind::Chunk, &contents(1)).is_err());
-    assert_eq!(cas.object_count(), 0);
+    assert!(cas.ids().iter().all(|id| !cas.is_safe(id)));
     shelf.is_down.store(false, Ordering::Relaxed);
     let id = cas.put(ObjectKind::Chunk, &contents(1))?;
+    assert!(shelf.frames.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id));
     let blob = cas.put_blob_bytes(&contents(2).repeat(40))?;
     for entry in std::fs::read_dir(dir.path())? {
         let path = entry?.path();

@@ -58,6 +58,7 @@ enum Opened {
 
 pub struct ClusterView {
     cluster: Arc<Cluster>,
+    since: Instant,
     opened: Mutex<BTreeMap<Shard, Opened>>,
 }
 
@@ -103,9 +104,10 @@ impl Opened {
 }
 
 impl ClusterView {
-    pub fn new(cluster: Arc<Cluster>) -> Self {
+    pub fn new(cluster: Arc<Cluster>, since: Instant) -> Self {
         Self {
             cluster,
+            since,
             opened: Mutex::default(),
         }
     }
@@ -121,13 +123,15 @@ impl ClusterView {
         }
         let mut pause = Duration::from_millis(2);
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut since = self.since;
         loop {
-            let view = self.cluster.open_view(shard)?;
+            let view = self.cluster.open_view(shard, since)?;
             match work(&view) {
                 Err(StorageError::Conflict(_)) if Instant::now() < deadline => {
                     self.give_back(view);
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(100));
+                    since = Instant::now();
                 }
                 outcome => {
                     opened.insert(shard, view);
@@ -139,8 +143,9 @@ impl ClusterView {
 
     pub(crate) fn open_every_shard(&self) -> Result<(), StorageError> {
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let since = Instant::now();
         for shard in self.cluster.shards().all() {
-            opened.insert(shard, self.cluster.open_view(shard)?);
+            opened.insert(shard, self.cluster.open_view(shard, since)?);
         }
         Ok(())
     }
@@ -162,10 +167,12 @@ impl Drop for ClusterView {
 }
 
 impl Cluster {
-    fn open_view(self: &Arc<Self>, shard: Shard) -> Result<Opened, StorageError> {
+    fn open_view(self: &Arc<Self>, shard: Shard, since: Instant) -> Result<Opened, StorageError> {
         if let Some(replica) = self.replica(shard) {
-            let (own, held) = (Arc::clone(self), Arc::clone(&replica));
-            self.wait(async move { own.caught_up(&held).await })??;
+            if !replica.is_fresh(since) {
+                let (own, held) = (Arc::clone(self), Arc::clone(&replica));
+                self.wait(async move { own.caught_up(&held).await })??;
+            }
             return Ok(Opened::Here(replica.state.view()?));
         }
         let own = Arc::clone(self);

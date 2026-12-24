@@ -1,4 +1,5 @@
 pub mod collect;
+pub mod freshness;
 pub mod meta_store;
 pub mod mvcc_catalog;
 mod pack_format;
@@ -20,7 +21,7 @@ pub use transaction::{
 };
 pub use segment_cas::{
     DamagedRange, IntegrityReport, LOCK_FILE, ObjectKind, RawCasWireFrame, RecoveryReport, SegmentCas,
-    SegmentCasConfig, StoredObject, encode_blob, free_space, sync_dir, write_file_atomic, write_private_file,
+    SegmentCasConfig, StoredObject, encode_blob, exclusive_lock, free_space, sync_dir, write_file_atomic, write_private_file,
 };
 pub use collect::Collected;
 pub use scrub::HealthReport;

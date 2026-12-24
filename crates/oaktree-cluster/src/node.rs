@@ -75,6 +75,17 @@ fn shard_file(dir: &std::path::Path, shard: Shard) -> PathBuf {
     dir.join("shards").join(format!("{shard}.redb"))
 }
 
+fn open_logs(dir: &std::path::Path) -> Result<Logs, StorageError> {
+    let before = dir.join("log.redb");
+    if before.exists() {
+        return Err(StorageError::UnsupportedFormat(format!(
+            "{} was written by an earlier version; start this server with an empty directory",
+            before.display()
+        )));
+    }
+    Logs::open(&dir.join("log"))
+}
+
 fn random_node() -> Result<NodeId, StorageError> {
     let mut raw = [0u8; 8];
     oaktree_crypto::fill_random(&mut raw).map_err(unavailable)?;
@@ -146,7 +157,7 @@ impl Cluster {
         let shards = Shards::new(founded.shards)?;
         let listener = TcpListener::bind(config.listen).await?;
         let cluster = Arc::new(Self {
-            logs: Logs::open(&config.dir.join("log.redb"))?,
+            logs: open_logs(&config.dir)?,
             own,
             shards,
             founded: founded.clone(),

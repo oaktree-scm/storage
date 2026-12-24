@@ -4,9 +4,10 @@ use crate::replica::unavailable;
 use crate::views::ClusterView;
 use crate::wire::{Ask, Reply};
 use futures_util::future::join_all;
+use oaktree_storage::freshness::{needed, renew};
 use oaktree_storage::placement::{SHARED, Shard};
 use oaktree_storage::{
-    Commit, Committed, Guard, MetaStore, Snapshot, StorageError, range_fingerprint,
+    Commit, Committed, Guard, MetaStore, Snapshot, StorageError, Versioned, range_fingerprint,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -135,16 +136,30 @@ impl Cluster {
         if let Some(guards) = shared {
             self.check(SHARED, guards).await?;
         }
-        let command = Command::Commit {
-            id,
-            commit: own,
-            seen,
-        };
-        match self.submit(decider, command).await? {
+        self.commit_in(decider, id, own, seen).await
+    }
+
+    async fn commit_in(
+        self: &Arc<Self>,
+        shard: Shard,
+        id: TxId,
+        commit: Commit,
+        seen: Option<u64>,
+    ) -> Result<Committed, StorageError> {
+        match self.submit(shard, Command::Commit { id, commit, seen }).await? {
             Answer::Committed(committed) => Ok(committed),
             Answer::Conflict(subject) => Err(StorageError::Conflict(subject)),
             other => Err(unavailable(format!("unexpected outcome: {other}"))),
         }
+    }
+
+    async fn commit_apart(self: Arc<Self>, commit: Commit) -> Result<(), StorageError> {
+        let parts = self.split(commit)?.parts;
+        let commits = parts.into_iter().map(|(shard, part)| {
+            let own = &self;
+            async move { own.commit_in(shard, new_id()?, part, None).await.map(drop) }
+        });
+        join_all(commits).await.into_iter().collect()
     }
 
     async fn commit_together(
@@ -288,7 +303,7 @@ impl Cluster {
 
     fn try_consistent_view(self: &Arc<Self>) -> Result<ClusterView, StorageError> {
         let (id, started) = (new_id()?, Instant::now());
-        let view = ClusterView::new(Arc::clone(self));
+        let view = ClusterView::new(Arc::clone(self), started);
         let opened = self
             .wait(Arc::clone(self).hold_all_still(id))?
             .and_then(|()| view.open_every_shard());
@@ -318,11 +333,35 @@ impl MetaStore for ClusterStore {
     }
 
     fn snapshot(&self) -> Result<Box<dyn Snapshot>, StorageError> {
-        Ok(Box::new(ClusterView::new(Arc::clone(&self.0))))
+        Ok(Box::new(ClusterView::new(Arc::clone(&self.0), needed())))
     }
 
     fn commit(&self, commit: Commit) -> Result<Committed, StorageError> {
-        self.0.wait(Arc::clone(&self.0).run_commit(commit))?
+        let outcome = self.0.wait(Arc::clone(&self.0).run_commit(commit))?;
+        renew();
+        outcome
+    }
+
+    fn read_fact(&self, key: &str) -> Result<Option<Versioned>, StorageError> {
+        if let Some(replica) = self.0.replica(self.0.shards().of_key(key))
+            && let Some(found) = replica.state.view()?.read(key)?
+        {
+            return Ok(Some(found));
+        }
+        self.snapshot()?.read(key)
+    }
+
+    fn commit_facts(
+        &self,
+        facts: BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StorageError> {
+        let commit = Commit {
+            writes: facts,
+            ..Commit::default()
+        };
+        let outcome = self.0.wait(Arc::clone(&self.0).commit_apart(commit))?;
+        renew();
+        outcome
     }
 
     fn is_still_true(&self, guards: Vec<Guard>) -> Result<bool, StorageError> {

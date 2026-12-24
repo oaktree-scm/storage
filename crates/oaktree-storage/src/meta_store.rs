@@ -99,6 +99,22 @@ pub trait MetaStore: Send + Sync {
     fn is_still_true(&self, _guards: Vec<Guard>) -> Result<bool, StorageError> {
         Ok(true)
     }
+
+    fn read_fact(&self, key: &str) -> Result<Option<Versioned>, StorageError> {
+        self.snapshot()?.read(key)
+    }
+
+    fn commit_facts(
+        &self,
+        facts: BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StorageError> {
+        let commit = Commit {
+            writes: facts,
+            ..Commit::default()
+        };
+        self.commit(commit).map(drop)
+    }
+
     fn revisions(&self) -> watch::Receiver<u64>;
 }
 

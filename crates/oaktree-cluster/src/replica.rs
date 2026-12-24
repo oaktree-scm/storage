@@ -4,17 +4,17 @@ use crate::log::Logs;
 use crate::machine::Machine;
 use crate::peers::Peers;
 use crate::state::ShardState;
+use crate::turns::Turns;
 use crate::wire::{Ask, Member, Reply, Shape};
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::Shard;
-use openraft::async_runtime::{Instant, WatchReceiver};
+use openraft::async_runtime::{Instant as _, WatchReceiver};
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::{BasicNode, ChangeMembers, Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
 
 const HEARTBEAT_MS: u64 = 150;
 const ELECTION_MS: (u64, u64) = (600, 1200);
@@ -29,21 +29,15 @@ pub fn unavailable(reason: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable(reason.to_string())
 }
 
-type Waiting = oneshot::Sender<Result<(), String>>;
-
-#[derive(Default)]
-struct Gate {
-    waiting: Vec<Waiting>,
-    busy: bool,
-}
-
 pub struct Replica {
     pub shard: Shard,
     pub raft: Raft<Oak, Machine>,
     pub state: Arc<ShardState>,
     own: NodeId,
     links: Arc<Links>,
-    gate: Mutex<Gate>,
+    leading: Arc<Turns<Result<u64, Option<Member>>>>,
+    catching_up: Arc<Turns<Result<(), String>>>,
+    fresh_as_of: Mutex<Option<Instant>>,
     shaping: tokio::sync::Mutex<()>,
 }
 
@@ -96,7 +90,9 @@ impl Replica {
             state,
             own,
             links,
-            gate: Mutex::default(),
+            leading: Arc::default(),
+            catching_up: Arc::default(),
+            fresh_as_of: Mutex::default(),
             shaping: tokio::sync::Mutex::default(),
         }))
     }
@@ -150,7 +146,19 @@ impl Replica {
         }
     }
 
-    pub async fn barrier_index(&self) -> Result<u64, Option<Member>> {
+    pub async fn barrier_index(self: &Arc<Self>) -> Result<u64, Option<Member>> {
+        if !self.leads() {
+            return Err(self.leader());
+        }
+        let own = Arc::clone(self);
+        let work = move || {
+            let own = Arc::clone(&own);
+            async move { own.confirm_leading().await }
+        };
+        self.leading.share(work).await.unwrap_or(Err(None))
+    }
+
+    async fn confirm_leading(&self) -> Result<u64, Option<Member>> {
         let barrier = self.raft.ensure_linearizable(ReadPolicy::ReadIndex);
         match tokio::time::timeout(TIME_FOR_BARRIER, barrier).await {
             Err(_) => Err(None),
@@ -162,7 +170,7 @@ impl Replica {
         }
     }
 
-    async fn pass_barrier(&self) -> Result<(), String> {
+    async fn pass_barrier(self: &Arc<Self>) -> Result<(), String> {
         let mut leader = match self.barrier_index().await {
             Ok(_) => return Ok(()),
             Err(leader) => leader.or_else(|| self.leader()),
@@ -194,35 +202,25 @@ impl Replica {
         Err(format!("shard {} keeps changing its leader", self.shard))
     }
 
-    pub async fn catch_up(self: &Arc<Self>) -> Result<(), StorageError> {
-        let (told, heard) = oneshot::channel();
-        let start = {
-            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-            gate.waiting.push(told);
-            !std::mem::replace(&mut gate.busy, true)
-        };
-        if start {
-            let own = Arc::clone(self);
-            tokio::spawn(async move { own.let_through().await });
-        }
-        heard.await.map_err(unavailable)?.map_err(unavailable)
+    pub fn is_fresh(&self, since: Instant) -> bool {
+        let fresh = self.fresh_as_of.lock().unwrap_or_else(|e| e.into_inner());
+        fresh.is_some_and(|as_of| as_of >= since)
     }
 
-    async fn let_through(&self) {
-        loop {
-            let waiting = {
-                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-                if gate.waiting.is_empty() {
-                    gate.busy = false;
-                    return;
-                }
-                std::mem::take(&mut gate.waiting)
-            };
-            let outcome = self.pass_barrier().await;
-            for told in waiting {
-                drop(told.send(outcome.clone()));
+    pub async fn catch_up(self: &Arc<Self>) -> Result<(), StorageError> {
+        let own = Arc::clone(self);
+        let work = move || {
+            let own = Arc::clone(&own);
+            async move {
+                let began = Instant::now();
+                own.pass_barrier().await?;
+                let mut fresh = own.fresh_as_of.lock().unwrap_or_else(|e| e.into_inner());
+                *fresh = (*fresh).max(Some(began));
+                Ok(())
             }
-        }
+        };
+        let passed = self.catching_up.share(work).await;
+        passed.unwrap_or_else(|| Err("a read was dropped".to_string())).map_err(unavailable)
     }
 
     fn keeps_up(&self, node: NodeId) -> bool {

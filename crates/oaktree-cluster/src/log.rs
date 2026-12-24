@@ -1,11 +1,10 @@
 use crate::command::{Oak, decode, encode};
+use crate::journal::{Journal, Record, Sizes};
 use oaktree_storage::StorageError;
-use oaktree_storage::meta_store::{database_error, open_tables};
 use oaktree_storage::placement::Shard;
 use openraft::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::OptionalSend;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io;
@@ -15,22 +14,36 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use tokio::sync::oneshot;
 
-const ENTRIES: TableDefinition<(u32, u64), &[u8]> = TableDefinition::new("entries_v1");
-const FACTS: TableDefinition<(u32, u8), &[u8]> = TableDefinition::new("facts_v1");
 const VOTE: u8 = 0;
 const COMMITTED: u8 = 1;
 const PURGED: u8 = 2;
 const WORK_AT_ONCE: usize = 1024;
+const BYTES_AT_ONCE: usize = 16 << 20;
 const KEEP_CLOSE: usize = 256;
 
 type Told = oneshot::Sender<Result<(), String>>;
 
 enum Work {
-    Append(Shard, Vec<(u64, Vec<u8>)>, Arc<Mutex<Lane>>, IOFlushed<Oak>),
-    Fact(Shard, u8, Vec<u8>, Option<Told>),
-    Truncate(Shard, u64, Told),
-    Purge(Shard, u64, Vec<u8>, Told),
-    Remove(Shard, Told),
+    Append(Vec<Record>, u64, Arc<Mutex<Lane>>, IOFlushed<Oak>),
+    Keep(Vec<Record>, Told),
+}
+
+impl Work {
+    fn take_records(&mut self) -> Vec<Record> {
+        match self {
+            Self::Append(records, ..) | Self::Keep(records, _) => std::mem::take(records),
+        }
+    }
+}
+
+fn size_of(records: &[Record]) -> usize {
+    records
+        .iter()
+        .map(|record| match record {
+            Record::Entry(_, _, bytes) | Record::Fact(_, _, bytes) => bytes.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 #[derive(Default)]
@@ -43,7 +56,7 @@ struct Lane {
 }
 
 struct Shared {
-    database: Arc<Database>,
+    journal: Arc<Journal>,
     work: Mutex<Option<mpsc::Sender<Work>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -74,89 +87,46 @@ fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
-fn write_all(database: &Database, group: &[Work]) -> Result<(), StorageError> {
-    let mut transaction = database.begin_write().map_err(database_error)?;
-    let lazy = group.iter().all(|work| matches!(work, Work::Fact(_, _, _, None)));
-    if lazy {
-        transaction.set_durability(Durability::None).map_err(database_error)?;
-    }
-    {
-        let mut entries = transaction.open_table(ENTRIES).map_err(database_error)?;
-        let mut facts = transaction.open_table(FACTS).map_err(database_error)?;
-        for work in group {
-            match work {
-                Work::Append(shard, all, ..) => {
-                    for (index, raw) in all {
-                        entries.insert((*shard, *index), raw.as_slice()).map_err(database_error)?;
-                    }
-                }
-                Work::Fact(shard, kind, raw, _) => {
-                    facts.insert((*shard, *kind), raw.as_slice()).map_err(database_error)?;
-                }
-                Work::Truncate(shard, from, _) => {
-                    entries
-                        .retain_in((*shard, *from)..=(*shard, u64::MAX), |_, _| false)
-                        .map_err(database_error)?;
-                }
-                Work::Purge(shard, up_to, raw, _) => {
-                    entries
-                        .retain_in((*shard, 0)..=(*shard, *up_to), |_, _| false)
-                        .map_err(database_error)?;
-                    facts.insert((*shard, PURGED), raw.as_slice()).map_err(database_error)?;
-                }
-                Work::Remove(shard, _) => {
-                    entries
-                        .retain_in((*shard, 0)..=(*shard, u64::MAX), |_, _| false)
-                        .map_err(database_error)?;
-                    facts
-                        .retain_in((*shard, 0)..=(*shard, u8::MAX), |_, _| false)
-                        .map_err(database_error)?;
-                }
-            }
-        }
-    }
-    transaction.commit().map_err(database_error)
-}
-
-fn keep_writing(database: &Database, inbox: &mpsc::Receiver<Work>) {
-    while let Ok(first) = inbox.recv() {
+fn keep_writing(journal: &Journal, inbox: &mpsc::Receiver<Work>) {
+    while let Ok(mut first) = inbox.recv() {
+        let mut records = first.take_records();
+        let mut size = size_of(&records);
         let mut group = vec![first];
-        group.extend(inbox.try_iter().take(WORK_AT_ONCE - 1));
-        let outcome = write_all(database, &group).map_err(|e| e.to_string());
+        while group.len() < WORK_AT_ONCE
+            && size < BYTES_AT_ONCE
+            && let Ok(mut work) = inbox.try_recv()
+        {
+            let more = work.take_records();
+            size += size_of(&more);
+            records.extend(more);
+            group.push(work);
+        }
+        let outcome = journal.write(records).map_err(|e| e.to_string());
         for work in group {
             match work {
-                Work::Append(_, all, lane, flushed) => {
-                    if let (Ok(()), Some((stored, _))) = (&outcome, all.last()) {
-                        lane.lock().unwrap_or_else(|e| e.into_inner()).let_go(*stored);
+                Work::Append(_, last, lane, flushed) => {
+                    if outcome.is_ok() {
+                        lane.lock().unwrap_or_else(|e| e.into_inner()).let_go(last);
                     }
                     flushed.io_completed(outcome.clone().map_err(io::Error::other));
                 }
-                Work::Fact(_, _, _, told) => {
-                    told.map(|told| told.send(outcome.clone()));
-                }
-                Work::Truncate(_, _, told) | Work::Purge(_, _, _, told) | Work::Remove(_, told) => {
-                    drop(told.send(outcome.clone()));
-                }
+                Work::Keep(_, told) => drop(told.send(outcome.clone())),
             }
         }
     }
 }
 
 impl Logs {
-    pub fn open(path: &Path) -> Result<Self, StorageError> {
-        let database = Arc::new(open_tables(path, &[ENTRIES.name(), FACTS.name()])?);
-        let transaction = database.begin_write().map_err(database_error)?;
-        transaction.open_table(ENTRIES).map_err(database_error)?;
-        transaction.open_table(FACTS).map_err(database_error)?;
-        transaction.commit().map_err(database_error)?;
+    pub fn open(dir: &Path) -> Result<Self, StorageError> {
+        let journal = Arc::new(Journal::open(dir, Sizes::default())?);
         let (work, inbox) = mpsc::channel();
-        let own = Arc::clone(&database);
+        let own = Arc::clone(&journal);
         let writer = std::thread::Builder::new()
             .name("oak-raft-log".to_string())
             .spawn(move || keep_writing(&own, &inbox))?;
         Ok(Self {
             shared: Arc::new(Shared {
-                database,
+                journal,
                 work: Mutex::new(Some(work)),
                 writer: Mutex::new(Some(writer)),
             }),
@@ -164,25 +134,18 @@ impl Logs {
     }
 
     pub fn shard(&self, shard: Shard) -> Result<ShardLog, StorageError> {
-        let transaction = self.shared.database.begin_read().map_err(database_error)?;
-        let facts = transaction.open_table(FACTS).map_err(database_error)?;
-        let entries = transaction.open_table(ENTRIES).map_err(database_error)?;
-        let fact = |kind: u8| facts.get((shard, kind)).map_err(database_error);
-        let purged: Option<LogIdOf<Oak>> =
-            fact(PURGED)?.map(|raw| decode(raw.value())).transpose()?;
-        let last = entries
-            .range((shard, 0)..=(shard, u64::MAX))
-            .map_err(database_error)?
-            .next_back()
-            .transpose()
-            .map_err(database_error)?
-            .map(|(_, raw)| decode::<EntryOf<Oak>>(raw.value()))
+        let journal = &self.shared.journal;
+        let fact = |kind: u8| journal.fact(shard, kind);
+        let purged: Option<LogIdOf<Oak>> = fact(PURGED).map(|raw| decode(&raw)).transpose()?;
+        let last = journal
+            .last(shard)?
+            .map(|raw| decode::<EntryOf<Oak>>(&raw))
             .transpose()?
             .map(|entry| entry.log_id);
         let lane = Lane {
             close: BTreeMap::new(),
-            vote: fact(VOTE)?.map(|raw| decode(raw.value())).transpose()?,
-            committed: fact(COMMITTED)?.map(|raw| decode(raw.value())).transpose()?.flatten(),
+            vote: fact(VOTE).map(|raw| decode(&raw)).transpose()?,
+            committed: fact(COMMITTED).map(|raw| decode(&raw)).transpose()?.flatten(),
             last: last.or(purged),
             purged,
         };
@@ -195,7 +158,7 @@ impl Logs {
 
     pub async fn remove(&self, shard: Shard) -> io::Result<()> {
         let (told, heard) = oneshot::channel();
-        self.shared.send(Work::Remove(shard, told))?;
+        self.shared.send(Work::Keep(vec![Record::Remove(shard)], told))?;
         heard.await.map_err(other)?.map_err(other)
     }
 }
@@ -226,18 +189,13 @@ impl ShardLog {
     }
 
     fn stored(&self, start: u64, end: u64) -> Result<Vec<EntryOf<Oak>>, StorageError> {
-        let transaction = self.shared.database.begin_read().map_err(database_error)?;
-        let entries = transaction.open_table(ENTRIES).map_err(database_error)?;
-        entries
-            .range((self.shard, start)..(self.shard, end))
-            .map_err(database_error)?
-            .map(|item| decode(item.map_err(database_error)?.1.value()))
-            .collect()
+        let raw = self.shared.journal.read(self.shard, start, end)?;
+        raw.iter().map(|raw| decode(raw)).collect()
     }
 
-    async fn wait(&self, work: impl FnOnce(Told) -> Work) -> io::Result<()> {
+    async fn keep(&self, records: Vec<Record>) -> io::Result<()> {
         let (told, heard) = oneshot::channel();
-        self.shared.send(work(told))?;
+        self.shared.send(Work::Keep(records, told))?;
         heard.await.map_err(other)?.map_err(other)
     }
 }
@@ -300,14 +258,14 @@ impl RaftLogStorage<Oak> for ShardLog {
 
     async fn save_vote(&mut self, vote: &VoteOf<Oak>) -> io::Result<()> {
         let raw = encode(vote).map_err(other)?;
-        self.wait(|told| Work::Fact(self.shard, VOTE, raw, Some(told))).await?;
+        self.keep(vec![Record::Fact(self.shard, VOTE, raw)]).await?;
         self.lane().vote = Some(*vote);
         Ok(())
     }
 
     async fn save_committed(&mut self, committed: Option<LogIdOf<Oak>>) -> io::Result<()> {
         let raw = encode(&committed).map_err(other)?;
-        self.shared.send(Work::Fact(self.shard, COMMITTED, raw, None))?;
+        self.shared.journal.write_later(self.shard, COMMITTED, raw);
         self.lane().committed = committed;
         Ok(())
     }
@@ -322,11 +280,12 @@ impl RaftLogStorage<Oak> for ShardLog {
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<EntryOf<Oak>> = entries.into_iter().collect();
-        let raw: Result<Vec<_>, StorageError> = entries
+        let records: Result<Vec<_>, StorageError> = entries
             .iter()
-            .map(|entry| Ok((entry.log_id.index, encode(entry)?)))
+            .map(|entry| Ok(Record::Entry(self.shard, entry.log_id.index, encode(entry)?)))
             .collect();
-        let raw = raw.map_err(other)?;
+        let records = records.map_err(other)?;
+        let last = entries.last().map_or(0, |entry| entry.log_id.index);
         {
             let mut lane = self.lane();
             for entry in entries {
@@ -334,7 +293,7 @@ impl RaftLogStorage<Oak> for ShardLog {
                 lane.close.insert(entry.log_id.index, entry);
             }
         }
-        self.shared.send(Work::Append(self.shard, raw, Arc::clone(&self.lane), flushed))
+        self.shared.send(Work::Append(records, last, Arc::clone(&self.lane), flushed))
     }
 
     async fn truncate_after(&mut self, last: Option<LogIdOf<Oak>>) -> io::Result<()> {
@@ -344,7 +303,7 @@ impl RaftLogStorage<Oak> for ShardLog {
             drop(lane.close.split_off(&from));
             lane.last = lane.last.min(last).max(lane.purged);
         }
-        self.wait(|told| Work::Truncate(self.shard, from, told)).await
+        self.keep(vec![Record::Truncate(self.shard, from)]).await
     }
 
     async fn purge(&mut self, up_to: LogIdOf<Oak>) -> io::Result<()> {
@@ -355,6 +314,8 @@ impl RaftLogStorage<Oak> for ShardLog {
             lane.purged = lane.purged.max(Some(up_to));
             lane.last = lane.last.max(Some(up_to));
         }
-        self.wait(|told| Work::Purge(self.shard, up_to.index, raw, told)).await
+        let records =
+            vec![Record::Purge(self.shard, up_to.index), Record::Fact(self.shard, PURGED, raw)];
+        self.keep(records).await
     }
 }

@@ -1,4 +1,5 @@
 use crate::StorageError;
+use crate::freshness::renew;
 use crate::meta_store::{Committed, MetaStore, RedbStore, Snapshot};
 use crate::transaction::{
     LARGEST_PAGE, Transaction, derived_key, event_stream, parse_object_id, parse_sequence, record_key, ref_key,
@@ -7,6 +8,7 @@ use oaktree_core::validate_kv_component;
 use oaktree_crypto::ObjectId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -211,6 +213,9 @@ impl MvccCatalog {
         let mut turn = None;
         let mut pause = SHORTEST_PAUSE;
         for attempt in 0..MAX_CONFLICT_RETRIES {
+            if attempt > 0 {
+                renew();
+            }
             if attempt == ATTEMPTS_BEFORE_QUEUEING && takes_turns {
                 turn = Some(self.contended.lock().unwrap_or_else(|e| e.into_inner()));
             } else if attempt >= ATTEMPTS_BEFORE_QUEUEING {
@@ -335,8 +340,8 @@ impl MvccCatalog {
         changeset_id: &ObjectId,
         subkey: &str,
     ) -> Result<Option<ObjectId>, StorageError> {
-        self.snapshot()?
-            .read(&derived_key(slot, changeset_id, subkey)?)?
+        self.store
+            .read_fact(&derived_key(slot, changeset_id, subkey)?)?
             .map(|record| parse_object_id(&record.bytes))
             .transpose()
     }
@@ -348,18 +353,19 @@ impl MvccCatalog {
         subkey: &str,
         derived_id: &ObjectId,
     ) -> Result<(), StorageError> {
-        self.write(|tx| tx.put_derived(slot, changeset_id, subkey, derived_id))
+        let record = (slot, *changeset_id, subkey.to_string(), *derived_id);
+        self.put_derived_batch(&[record])
     }
 
     pub fn put_derived_batch(
         &self,
         entries: &[(DerivedSlot, ObjectId, String, ObjectId)],
     ) -> Result<(), StorageError> {
-        self.write(|tx| {
-            entries.iter().try_for_each(|(slot, changeset_id, subkey, derived_id)| {
-                tx.put_derived(*slot, changeset_id, subkey, derived_id)
-            })
-        })
+        let facts = entries.iter().map(|(slot, changeset_id, subkey, derived_id)| {
+            let key = derived_key(*slot, changeset_id, subkey)?;
+            Ok((key, Some(derived_id.as_bytes().to_vec())))
+        });
+        self.put_facts(facts.collect::<Result<_, StorageError>>()?)
     }
 
     pub fn put_json<T: Serialize>(
@@ -371,12 +377,41 @@ impl MvccCatalog {
         self.write(|tx| tx.put(space, key, value))
     }
 
-    pub fn put_json_batch<T: Serialize>(
+    pub fn put_fact_batch<T: Serialize>(
         &self,
         space: &str,
         items: &[(String, T)],
     ) -> Result<(), StorageError> {
-        self.write(|tx| items.iter().try_for_each(|(key, value)| tx.put(space, key, value)))
+        let facts = items
+            .iter()
+            .map(|(key, value)| Ok((record_key(space, key)?, Some(serde_json::to_vec(value)?))));
+        self.put_facts(facts.collect::<Result<_, StorageError>>()?)
+    }
+
+    pub fn get_fact<T: DeserializeOwned>(
+        &self,
+        space: &str,
+        key: &str,
+    ) -> Result<Option<T>, StorageError> {
+        self.store
+            .read_fact(&record_key(space, key)?)?
+            .map(|record| Ok(serde_json::from_slice(&record.bytes)?))
+            .transpose()
+    }
+
+    fn put_facts(&self, facts: BTreeMap<String, Option<Vec<u8>>>) -> Result<(), StorageError> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let mut pause = SHORTEST_PAUSE;
+        for _ in 1..MAX_CONFLICT_RETRIES {
+            match self.store.commit_facts(facts.clone()) {
+                Err(StorageError::Conflict(_)) => std::thread::sleep(pause),
+                outcome => return outcome,
+            }
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+        self.store.commit_facts(facts)
     }
 
     pub fn get_json<T: DeserializeOwned>(
