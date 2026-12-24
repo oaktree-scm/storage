@@ -422,32 +422,6 @@ impl SegmentCas {
         Ok(id)
     }
 
-    pub fn put_verified(
-        &self,
-        kind: ObjectKind,
-        expected_id: ObjectId,
-        raw: &[u8],
-    ) -> Result<(), StorageError> {
-        if raw.len() > self.config.max_object_bytes {
-            return Err(StorageError::SizeLimitExceeded {
-                size: raw.len(),
-                max: self.config.max_object_bytes,
-            });
-        }
-        let actual = hash_domain(kind.hash_domain(), raw);
-        if !actual.ct_eq(&expected_id) {
-            return Err(StorageError::IntegrityMismatch {
-                expected: expected_id,
-                actual,
-            });
-        }
-        if self.is_safe(&expected_id) {
-            return Ok(());
-        }
-        let (payload, compressed) = encode_payload(raw, self.config.zstd_level)?;
-        self.commit_encoded_batch(&[(expected_id, kind, raw.len() as u32, payload, compressed)])
-    }
-
     pub fn put_batch(&self, items: &[(ObjectKind, Vec<u8>)]) -> Result<Vec<ObjectId>, StorageError> {
         for (_, data) in items {
             if data.len() > self.config.max_object_bytes {
@@ -712,17 +686,6 @@ impl SegmentCas {
         }
     }
 
-    pub fn verify_all_objects(&self) -> Result<usize, StorageError> {
-        let report = self.check_integrity();
-        match report.damaged_objects.first() {
-            Some(id) => Err(StorageError::CorruptFrame(format!(
-                "{} damaged objects, first {id}",
-                report.damaged_objects.len()
-            ))),
-            None => Ok(report.verified_objects),
-        }
-    }
-
     pub fn get_raw_wire_frame(&self, id: &ObjectId) -> Result<RawCasWireFrame, StorageError> {
         self.healing(id, || self.frame_here(id))
     }
@@ -736,10 +699,6 @@ impl SegmentCas {
             compressed: header.compressed,
             payload,
         })
-    }
-
-    pub fn put_raw_wire_frame_verified(&self, frame: &RawCasWireFrame) -> Result<(), StorageError> {
-        self.put_raw_wire_batch_verified(std::slice::from_ref(frame))
     }
 
     pub fn put_raw_wire_batch_verified(

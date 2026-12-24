@@ -191,7 +191,8 @@ fn a_torn_tail_is_kept_aside_and_earlier_objects_survive() -> TestResult {
         assert_eq!(kept + saved, cut);
         let readable = stored.keys().filter(|id| cas.contains(id)).count();
         assert_eq!(readable, cas.object_count());
-        assert_eq!(cas.verify_all_objects()?, readable);
+        let checked = cas.check_integrity();
+        assert_eq!((checked.verified_objects, checked.damaged_objects), (readable, Vec::new()));
         drop(cas);
         fs::remove_dir_all(&copy)?;
     }

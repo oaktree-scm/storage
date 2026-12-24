@@ -27,6 +27,10 @@ fn change<'a>(name: &'a str, from: Option<ObjectId>, to: Option<ObjectId>) -> Re
     }
 }
 
+fn put<T: serde::Serialize>(catalog: &MvccCatalog, key: &str, value: &T) -> Result<(), StorageError> {
+    catalog.transact(|tx| tx.put("space", key, value)).map(|_| ())
+}
+
 #[test]
 fn a_transaction_applies_whole_or_not_at_all() -> TestResult {
     let (_dir, catalog) = open()?;
@@ -56,17 +60,17 @@ fn a_transaction_applies_whole_or_not_at_all() -> TestResult {
 #[test]
 fn a_stale_read_or_a_changed_listing_forces_a_retry() -> TestResult {
     let (_dir, catalog) = open()?;
-    catalog.put_json("space", "balance", &10u64)?;
+    put(&catalog, "balance", &10u64)?;
     let mut stale = catalog.begin()?;
     let seen: Option<u64> = stale.get("space", "balance")?;
     stale.put("space", "copy", &seen)?;
-    catalog.put_json("space", "balance", &10u64)?;
+    put(&catalog, "balance", &10u64)?;
     assert!(matches!(catalog.commit(stale), Err(StorageError::Conflict(_))));
 
     let mut lister = catalog.begin()?;
     let members: Vec<(String, u64)> = lister.list("space", "", None, 100)?;
     lister.put("other", "count", &members.len())?;
-    catalog.put_json("space", "newcomer", &1u64)?;
+    put(&catalog, "newcomer", &1u64)?;
     assert!(matches!(catalog.commit(lister), Err(StorageError::Conflict(_))));
     Ok(())
 }
@@ -75,7 +79,7 @@ fn a_stale_read_or_a_changed_listing_forces_a_retry() -> TestResult {
 fn a_transaction_sees_its_own_writes_in_order() -> TestResult {
     let (_dir, catalog) = open()?;
     for key in ["a", "b", "c", "d"] {
-        catalog.put_json("space", key, &key)?;
+        put(&catalog, key, &key)?;
     }
     let mut tx = catalog.begin()?;
     tx.delete("space", "b")?;

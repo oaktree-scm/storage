@@ -118,21 +118,24 @@ mod tests {
 
         let dir2 = unique_temp_dir("segcas_dst");
         let dst_cas = SegmentCas::open(&dir2, SegmentCasConfig::default())?;
-        dst_cas.put_raw_wire_frame_verified(&wire_frame)?;
+        let receive = |frame: &RawCasWireFrame| {
+            dst_cas.put_raw_wire_batch_verified(std::slice::from_ref(frame))
+        };
+        receive(&wire_frame)?;
         assert_eq!(dst_cas.get(&chunk_id)?.data, cas.get(&chunk_id)?.data);
 
         let mut zip_lie = wire_frame.clone();
         zip_lie.raw_len = 8;
-        assert!(dst_cas.put_raw_wire_frame_verified(&zip_lie).is_err());
+        assert!(receive(&zip_lie).is_err());
 
         let mut zip_lie_fresh = wire_frame.clone();
         zip_lie_fresh.id = hash_domain(HashDomain::Chunk, b"zip-lie-fresh-object");
         zip_lie_fresh.raw_len = 8;
-        assert!(dst_cas.put_raw_wire_frame_verified(&zip_lie_fresh).is_err());
+        assert!(receive(&zip_lie_fresh).is_err());
 
-        let fake_id = hash_domain(HashDomain::Chunk, b"legit");
-        let poisoned = cas.put_verified(ObjectKind::Chunk, fake_id, b"tampered");
-        assert!(matches!(poisoned, Err(StorageError::IntegrityMismatch { .. })));
+        let mut poisoned = wire_frame.clone();
+        poisoned.id = hash_domain(HashDomain::Chunk, b"legit");
+        assert!(matches!(receive(&poisoned), Err(StorageError::IntegrityMismatch { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);

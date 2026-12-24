@@ -246,13 +246,6 @@ impl MvccCatalog {
         Err(StorageError::Conflict(last).into())
     }
 
-    fn write<T>(
-        &self,
-        work: impl FnMut(&mut Transaction) -> Result<T, StorageError>,
-    ) -> Result<T, StorageError> {
-        Ok(self.transact(work)?.0)
-    }
-
     pub fn revision(&self) -> u64 {
         *self.store.revisions().borrow()
     }
@@ -366,15 +359,6 @@ impl MvccCatalog {
             Ok((key, Some(derived_id.as_bytes().to_vec())))
         });
         self.put_facts(facts.collect::<Result<_, StorageError>>()?)
-    }
-
-    pub fn put_json<T: Serialize>(
-        &self,
-        space: &str,
-        key: &str,
-        value: &T,
-    ) -> Result<(), StorageError> {
-        self.write(|tx| tx.put(space, key, value))
     }
 
     pub fn put_fact_batch<T: Serialize>(
