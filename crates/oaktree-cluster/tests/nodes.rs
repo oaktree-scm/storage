@@ -1,0 +1,530 @@
+mod support;
+
+use oaktree_crypto::ObjectId;
+use oaktree_storage::placement::SHARED;
+use oaktree_storage::{MvccCatalog, StorageError, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use support::history::{Done, check};
+use support::{Net, Tested, blocking, eventually};
+use tokio::sync::watch;
+
+fn trace() {
+    drop(
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_node_keeps_what_it_is_told() -> Tested {
+    trace();
+    let mut net = Net::start(1, 4).await?;
+    let catalog = net.catalog(0)?;
+    blocking(move || -> Result<(), StorageError> {
+        catalog.transact(|tx| -> Result<(), StorageError> {
+            tx.put("sys.names", "one", &1)?;
+            tx.put("repo.things", "a/x", &2)?;
+            tx.put("repo.things", "b/x", &3)
+        })?;
+        Ok(())
+    })
+    .await??;
+    net.stop(0).await;
+    net.wake(0).await?;
+    let catalog = net.catalog(0)?;
+    let found = blocking(move || {
+        catalog.look(|tx| -> Result<_, StorageError> {
+            let one: Option<i32> = tx.get("sys.names", "one")?;
+            let all: Vec<(String, i32)> = tx.list("repo.things", "", None, 10)?;
+            Ok((one, all))
+        })
+    })
+    .await??;
+    assert_eq!(found, (Some(1), vec![("a/x".to_string(), 2), ("b/x".to_string(), 3)]));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_nodes_agree() -> Tested {
+    trace();
+    let net = Net::start(3, 4).await?;
+    net.settle().await?;
+    for writer in 0..3u32 {
+        let catalog = net.catalog(writer as usize)?;
+        blocking(move || {
+            catalog.transact(|tx| -> Result<(), StorageError> {
+                tx.put("sys.names", &format!("n{writer}"), &writer)?;
+                tx.put("repo.things", &format!("r{writer}/x"), &writer)
+            })
+        })
+        .await??;
+        for reader in 0..3 {
+            let catalog = net.catalog(reader)?;
+            let found = blocking(move || {
+                catalog.look(|tx| -> Result<_, StorageError> {
+                    let name: Option<u32> = tx.get("sys.names", &format!("n{writer}"))?;
+                    let thing: Option<u32> = tx.get("repo.things", &format!("r{writer}/x"))?;
+                    Ok((name, thing))
+                })
+            })
+            .await??;
+            assert_eq!(found, (Some(writer), Some(writer)), "node {reader} after {writer}");
+        }
+    }
+    Ok(())
+}
+
+const KEYS: [(&str, &str); 8] = [
+    ("sys.lists", "a"),
+    ("sys.lists", "b"),
+    ("repo.lists", "one/a"),
+    ("repo.lists", "one/b"),
+    ("repo.lists", "two/a"),
+    ("repo.lists", "three/a"),
+    ("repo.lists", "four/a"),
+    ("repo.lists", "five/a"),
+];
+
+fn change(
+    catalog: &MvccCatalog,
+    id: u32,
+    picks: &[usize],
+    adds: usize,
+) -> (Done, Result<(), StorageError>) {
+    let mut done = Done {
+        id,
+        began: Instant::now(),
+        ended: None,
+        saw: BTreeMap::new(),
+        added_to: BTreeSet::new(),
+    };
+    let mut work = |tx: &mut Transaction| -> Result<(), StorageError> {
+        done.saw.clear();
+        done.added_to.clear();
+        for (at, pick) in picks.iter().enumerate() {
+            let (space, key) = KEYS[*pick];
+            let mut list: Vec<u32> = tx.get(space, key)?.unwrap_or_default();
+            done.saw.insert(key.to_string(), list.clone());
+            if at < adds {
+                list.push(id);
+                done.added_to.insert(key.to_string());
+                tx.put(space, key, &list)?;
+            }
+        }
+        Ok(())
+    };
+    let outcome = if adds == 0 {
+        catalog.look(&mut work)
+    } else {
+        catalog.transact(&mut work).map(|_| ())
+    };
+    if outcome.is_ok() {
+        done.ended = Some(Instant::now());
+    }
+    (done, outcome)
+}
+
+fn keep_changing(
+    catalogs: &watch::Receiver<Vec<Option<Arc<MvccCatalog>>>>,
+    seed: u64,
+    next: &AtomicU32,
+    until: Instant,
+) -> Vec<Done> {
+    let mut dice = Dice(seed);
+    let mut all = Vec::new();
+    while Instant::now() < until {
+        let node = dice.below(catalogs.borrow().len());
+        let Some(catalog) = catalogs.borrow()[node].clone() else {
+            continue;
+        };
+        let mut picks: Vec<usize> = (0..3).map(|_| dice.below(KEYS.len())).collect();
+        picks.sort_unstable();
+        picks.dedup();
+        let turn = dice.below(picks.len());
+        picks.rotate_left(turn);
+        let adds = dice.below(3).min(picks.len());
+        if adds == 0 {
+            picks.truncate(1);
+        }
+        let (done, outcome) = change(&catalog, next.fetch_add(1, Ordering::Relaxed), &picks, adds);
+        let is_certain_failure = matches!(outcome, Err(StorageError::Conflict(_)));
+        if outcome.is_ok() || !is_certain_failure {
+            all.push(done);
+        }
+    }
+    all
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit.max(1) as u64) as usize
+    }
+}
+
+async fn make_trouble(
+    net: &mut Net,
+    catalogs: &watch::Sender<Vec<Option<Arc<MvccCatalog>>>>,
+    until: Instant,
+    dice: &mut Dice,
+) -> Tested<usize> {
+    let mut troubles = 0;
+    while Instant::now() + Duration::from_secs(8) < until {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let victim = match net.leader(u32::try_from(dice.below(4))?) {
+            Some(leader) if dice.below(2) == 0 => leader,
+            _ => dice.below(net.nodes.len()),
+        };
+        troubles += 1;
+        if dice.below(2) == 0 {
+            net.cut_off(&[victim]);
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            net.heal();
+        } else {
+            catalogs.send_modify(|all| all[victim] = None);
+            net.stop(victim).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            net.wake(victim).await?;
+            let catalog = net.catalog(victim)?;
+            catalogs.send_modify(|all| all[victim] = Some(catalog));
+        }
+    }
+    Ok(troubles)
+}
+
+async fn torture(nodes: usize, seconds: u64, with_trouble: bool) -> Tested {
+    trace();
+    let mut net = Net::start(nodes, 3).await?;
+    net.settle().await?;
+    let seed = u64::from(std::process::id()) * 7919 + 1;
+    eprintln!("seed {seed}");
+    let until = Instant::now() + Duration::from_secs(seconds);
+    let all: Vec<_> = (0..nodes).map(|at| net.catalog(at).ok()).collect();
+    let catalogs = watch::channel(all).0;
+    let next = Arc::new(AtomicU32::new(1));
+    let workers: Vec<_> = (0..12u64)
+        .map(|own| {
+            let (catalogs, next) = (catalogs.subscribe(), Arc::clone(&next));
+            let seed = (seed + own + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            tokio::task::spawn_blocking(move || keep_changing(&catalogs, seed, &next, until))
+        })
+        .collect();
+    let troubles = if with_trouble {
+        make_trouble(&mut net, &catalogs, until, &mut Dice(seed)).await?
+    } else {
+        0
+    };
+    let mut all = Vec::new();
+    for worker in workers {
+        all.extend(worker.await?);
+    }
+    net.settle().await?;
+    let mut pictures = Vec::new();
+    for at in 0..nodes {
+        let catalog = net.catalog(at)?;
+        let lists = blocking(move || {
+            catalog.look(|tx| -> Result<_, StorageError> {
+                let mut lists = BTreeMap::new();
+                for (space, key) in KEYS {
+                    let list: Vec<u32> = tx.get(space, key)?.unwrap_or_default();
+                    lists.insert(key.to_string(), list);
+                }
+                Ok(lists)
+            })
+        })
+        .await??;
+        pictures.push(lists);
+    }
+    assert!(pictures.windows(2).all(|pair| pair[0] == pair[1]), "nodes disagree");
+    let unsure = all.iter().filter(|done| done.ended.is_none()).count();
+    let count = blocking(move || check(&all, &pictures[0], &["a", "b"])).await??;
+    eprintln!("{count} changes in order, {unsure} unsure, {troubles} troubles");
+    assert!(count > 200, "too little happened: {count}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_on_many_shards_have_one_order() -> Tested {
+    torture(3, 10, false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_loses_and_reorders_nothing() -> Tested {
+    torture(3, 40, true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn five_nodes_survive_trouble() -> Tested {
+    torture(5, 40, true).await
+}
+
+async fn longest_wait(net: &mut Net, is_stopped: bool) -> Tested<Duration> {
+    net.settle().await?;
+    let lost = net.leader(SHARED).ok_or("no leader")?;
+    let writers: Vec<_> = (0..3).filter(|at| *at != lost).collect();
+    let until = Instant::now() + Duration::from_secs(9);
+    let mut working = Vec::new();
+    for at in writers {
+        for keys in [[0usize, 2], [4, 5]] {
+            let catalog = net.catalog(at)?;
+            working.push(tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+                let mut longest = Duration::ZERO;
+                while Instant::now() < until {
+                    let start = Instant::now();
+                    let (_, outcome) = change(&catalog, 1, &keys, 2);
+                    outcome?;
+                    longest = longest.max(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(longest)
+            }));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if is_stopped {
+        net.stop(lost).await;
+    } else {
+        net.cut_off(&[lost]);
+    }
+    let mut longest = Duration::ZERO;
+    for work in working {
+        longest = longest.max(work.await??);
+    }
+    net.heal();
+    if is_stopped {
+        net.wake(lost).await?;
+    }
+    Ok(longest)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_leader_is_replaced_quickly() -> Tested {
+    trace();
+    let mut net = Net::start(3, 3).await?;
+    let cut = longest_wait(&mut net, false).await?;
+    let stopped = longest_wait(&mut net, true).await?;
+    eprintln!("longest wait: {cut:?} when cut off, {stopped:?} when stopped");
+    assert!(cut < Duration::from_secs(5), "{cut:?}");
+    assert!(stopped < Duration::from_secs(2), "{stopped:?}");
+    Ok(())
+}
+
+async fn fill(net: &Net, at: usize, from: u32) -> Tested {
+    let catalog = net.catalog(at)?;
+    blocking(move || {
+        for id in from..from + 100 {
+            catalog.transact(|tx| -> Result<(), StorageError> {
+                tx.put("sys.filled", &format!("{id:04}"), &id)?;
+                tx.put("repo.filled", &format!("r{id}/x"), &"y".repeat(2000))
+            })?;
+        }
+        Ok::<_, StorageError>(())
+    })
+    .await??;
+    Ok(())
+}
+
+async fn count(net: &Net, at: usize) -> Tested<(usize, usize)> {
+    let catalog = net.catalog(at)?;
+    Ok(blocking(move || {
+        catalog.look(|tx| -> Result<_, StorageError> {
+            let shared: Vec<(String, u32)> = tx.list("sys.filled", "", None, 9999)?;
+            let owned: Vec<(String, String)> = tx.list("repo.filled", "", None, 9999)?;
+            Ok((shared.len(), owned.len()))
+        })
+    })
+    .await??)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_come_go_and_are_replaced() -> Tested {
+    trace();
+    let mut net = Net::start(1, 6).await?;
+    fill(&net, 0, 0).await?;
+    for _ in 0..3 {
+        net.add().await?;
+    }
+    net.settle().await?;
+    fill(&net, 3, 100).await?;
+    let (first, second) = (net.node(0)?.own().id, net.node(1)?.own().id);
+    net.node(2)?.leave(first, false).await?;
+    let left = net.node(2)?;
+    eventually("the first node to leave", || {
+        left.layout().is_ok_and(|layout| !layout.nodes.contains_key(&first))
+    })
+    .await?;
+    net.stop(0).await;
+    net.settle().await?;
+    fill(&net, 1, 200).await?;
+    let newest = net.add().await?;
+    net.stop(1).await;
+    net.node(newest)?.leave(second, true).await?;
+    let left = net.node(newest)?;
+    eventually("the lost node to be replaced", || {
+        left.layout().is_ok_and(|layout| {
+            layout.nodes.len() == 3 && layout.places.values().all(|place| place.nodes.len() == 3)
+        })
+    })
+    .await?;
+    net.settle().await?;
+    fill(&net, 2, 300).await?;
+    for at in [2, 3, newest] {
+        assert_eq!(count(&net, at).await?, (400, 400), "node {at}");
+    }
+    Ok(())
+}
+
+async fn put(net: &Net, at: usize, from: u32) -> Tested<Vec<ObjectId>> {
+    let cas = net.cas(at)?;
+    Ok(blocking(move || {
+        (from..from + 30)
+            .map(|id| cas.put_blob_bytes(id.to_string().repeat(9000).as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await??)
+}
+
+async fn all_there(net: &Net, at: usize, ids: &[ObjectId]) -> Tested {
+    let (cas, ids) = (net.cas(at)?, ids.to_vec());
+    blocking(move || -> Result<(), StorageError> {
+        for id in ids {
+            cas.get_blob_bytes(&id)?;
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contents_survive_the_loss_of_the_node_that_took_them() -> Tested {
+    trace();
+    let mut net = Net::start(5, 3).await?;
+    net.settle().await?;
+    let first = put(&net, 0, 0).await?;
+    let unrelated = put(&net, 0, 1000).await?;
+    for at in 1..5 {
+        all_there(&net, at, &first).await?;
+    }
+    let lost = net.node(0)?.own().id;
+    net.cut_off(&[0]);
+    let second = put(&net, 1, 100).await?;
+    assert!(put(&net, 0, 200).await.is_err(), "a lonely node took something");
+    all_there(&net, 2, &unrelated).await?;
+    let known = net.node(2)?;
+    known.leave(lost, true).await?;
+    eventually("copies to be made again", || {
+        known.layout().is_ok_and(|layout| layout.nodes.len() == 4 && layout.is_settled())
+    })
+    .await?;
+    let layout = known.layout()?;
+    for id in first.iter().chain(&second).chain(&unrelated) {
+        let held = layout.holders(id).into_iter().take(3).filter(|member| {
+            net.nodes.iter().any(|node| {
+                let is_it = node.cluster.as_ref().is_some_and(|own| own.own() == member);
+                is_it && node.cas.as_ref().is_some_and(|cas| cas.contains(id))
+            })
+        });
+        assert_eq!(held.count(), 3, "{id}");
+    }
+    net.stop(3).await;
+    all_there(&net, 4, &first).await?;
+    all_there(&net, 4, &second).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consistent_snapshot_never_shows_half_a_change() -> Tested {
+    trace();
+    let net = Net::start(3, 4).await?;
+    net.settle().await?;
+    let is_over = Arc::new(AtomicU32::new(0));
+    let mut writers = Vec::new();
+    for writer in 0..4u32 {
+        let (catalog, is_over) = (net.catalog(writer as usize % 3)?, Arc::clone(&is_over));
+        writers.push(tokio::task::spawn_blocking(move || -> Result<u32, StorageError> {
+            let mut count = 0;
+            while is_over.load(Ordering::Relaxed) == 0 {
+                count += 1;
+                catalog.transact(|tx| -> Result<(), StorageError> {
+                    tx.put("sys.same", &format!("w{writer}"), &count)?;
+                    (0..5).try_for_each(|owner| {
+                        tx.put("repo.same", &format!("r{owner}/w{writer}"), &count)
+                    })
+                })?;
+            }
+            Ok(count)
+        }));
+    }
+    let mut longest = Duration::ZERO;
+    for round in 0..20 {
+        let catalog = net.catalog(round % 3)?;
+        let (taken, seen) = blocking(move || -> Result<_, StorageError> {
+            let began = Instant::now();
+            let view = catalog.consistent_snapshot()?;
+            let taken = began.elapsed();
+            let mut seen: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+            for part in 0..view.parts() {
+                for (key, record) in view.scan_part(part, None, usize::MAX)? {
+                    if key.contains(".same\0") {
+                        let writer = key[key.len() - 2..].to_string();
+                        seen.entry(writer).or_default().push(record.bytes);
+                    }
+                }
+            }
+            Ok((taken, seen))
+        })
+        .await??;
+        longest = longest.max(taken);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (writer, values) in seen {
+            assert_eq!(values.len(), 6, "{writer}: {values:?}");
+            assert!(values.iter().all(|value| *value == values[0]), "{writer}: {values:?}");
+        }
+    }
+    is_over.store(1, Ordering::Relaxed);
+    let mut total = 0;
+    for writer in writers {
+        total += writer.await??;
+    }
+    println!("{total} changes; the slowest snapshot began after {longest:?}");
+    assert!(total > 50);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_is_replaced_from_another_node() -> Tested {
+    trace();
+    let net = Net::start(3, 3).await?;
+    net.settle().await?;
+    let ids = put(&net, 0, 0).await?;
+    let cas = net.cas(1)?;
+    let (own, wanted) = (Arc::clone(&cas), ids.clone());
+    eventually("every node to hold everything", move || {
+        wanted.iter().all(|id| own.contains(id))
+    })
+    .await?;
+    let pack = std::fs::read_dir(cas.root())?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| path.extension().is_some_and(|kind| kind == "oakpack"))
+        .ok_or("no pack")?;
+    let mut bytes = std::fs::read(&pack)?;
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xFF;
+    std::fs::OpenOptions::new().write(true).open(&pack)?.write_all_at(&bytes, 0)?;
+    let own = Arc::clone(&cas);
+    blocking(move || own.check_for(Duration::from_secs(60))).await?;
+    let report = cas.health();
+    assert_eq!((report.healed, report.damaged), (1, 0), "{report:?}");
+    assert!(cas.check_integrity().is_intact());
+    all_there(&net, 1, &ids).await
+}

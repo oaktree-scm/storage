@@ -1,0 +1,318 @@
+use crate::command::{Answer, NodeId, Oak, Proposal};
+use crate::link::{Lane, Links};
+use crate::log::Logs;
+use crate::machine::Machine;
+use crate::peers::Peers;
+use crate::state::ShardState;
+use crate::wire::{Ask, Member, Reply, Shape};
+use oaktree_storage::StorageError;
+use oaktree_storage::placement::Shard;
+use openraft::async_runtime::{Instant, WatchReceiver};
+use openraft::errors::{ClientWriteError, RaftError};
+use openraft::{BasicNode, ChangeMembers, Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+const HEARTBEAT_MS: u64 = 150;
+const ELECTION_MS: (u64, u64) = (600, 1200);
+const SNAPSHOT_AFTER: u64 = 20_000;
+const KEEP_LOGS: u64 = 5_000;
+const TIME_FOR_BARRIER: Duration = Duration::from_secs(1);
+const TIME_TO_APPLY: Duration = Duration::from_secs(5);
+const ANSWERED_LATELY: Duration = Duration::from_millis(600);
+const CLOSE_BEHIND: u64 = 256;
+
+pub fn unavailable(reason: impl std::fmt::Display) -> StorageError {
+    StorageError::Unavailable(reason.to_string())
+}
+
+type Waiting = oneshot::Sender<Result<(), String>>;
+
+#[derive(Default)]
+struct Gate {
+    waiting: Vec<Waiting>,
+    busy: bool,
+}
+
+pub struct Replica {
+    pub shard: Shard,
+    pub raft: Raft<Oak, Machine>,
+    pub state: Arc<ShardState>,
+    own: NodeId,
+    links: Arc<Links>,
+    gate: Mutex<Gate>,
+    shaping: tokio::sync::Mutex<()>,
+}
+
+fn settings() -> Result<Arc<Config>, StorageError> {
+    let config = Config {
+        cluster_name: "oak".to_string(),
+        heartbeat_interval: HEARTBEAT_MS,
+        election_timeout_min: ELECTION_MS.0,
+        election_timeout_max: ELECTION_MS.1,
+        max_in_snapshot_log_to_keep: KEEP_LOGS,
+        purge_batch_size: 256,
+        replication_lag_threshold: SNAPSHOT_AFTER,
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(SNAPSHOT_AFTER),
+        enable_pre_vote: Some(true),
+        ..Config::default()
+    };
+    Ok(Arc::new(config.validate().map_err(unavailable)?))
+}
+
+pub fn member(id: NodeId, node: &BasicNode) -> Member {
+    Member {
+        id,
+        address: node.addr.clone(),
+    }
+}
+
+impl Replica {
+    pub async fn open(
+        shard: Shard,
+        own: NodeId,
+        path: PathBuf,
+        logs: &Logs,
+        links: Arc<Links>,
+    ) -> Result<Arc<Self>, StorageError> {
+        let state = tokio::task::spawn_blocking(move || ShardState::open(path))
+            .await
+            .map_err(unavailable)??;
+        let state = Arc::new(state);
+        let peers = Peers {
+            links: Arc::clone(&links),
+            shard,
+        };
+        let log = logs.shard(shard)?;
+        let raft = Raft::new(own, settings()?, peers, log, Machine(Arc::clone(&state)))
+            .await
+            .map_err(unavailable)?;
+        Ok(Arc::new(Self {
+            shard,
+            raft,
+            state,
+            own,
+            links,
+            gate: Mutex::default(),
+            shaping: tokio::sync::Mutex::default(),
+        }))
+    }
+
+    pub async fn begin_alone(&self, address: &str) -> Result<(), StorageError> {
+        if self.raft.is_initialized().await.map_err(unavailable)? {
+            return Ok(());
+        }
+        let members = BTreeMap::from([(self.own, BasicNode::new(address))]);
+        self.raft.initialize(members).await.map_err(unavailable)
+    }
+
+    pub fn leads(&self) -> bool {
+        self.raft.metrics().borrow_watched().state == ServerState::Leader
+    }
+
+    pub fn leader(&self) -> Option<Member> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let leader = metrics.current_leader?;
+        let membership = metrics.membership_config.membership();
+        membership.get_node(&leader).map(|node| member(leader, node))
+    }
+
+    pub fn shape(&self) -> Shape {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let membership = metrics.membership_config.membership();
+        let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+        let (inside, outside): (Vec<_>, Vec<_>) = membership
+            .nodes()
+            .map(|(id, node)| member(*id, node))
+            .partition(|member| voters.contains(&member.id));
+        Shape {
+            voters: inside.into_iter().collect(),
+            learners: outside.into_iter().collect(),
+            leader: metrics.current_leader,
+        }
+    }
+
+    pub async fn submit(&self, proposal: Proposal) -> Result<Answer, Option<Member>> {
+        match self.raft.client_write(proposal).await {
+            Ok(response) => Ok(response.data),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to))) => {
+                Err(to.leader_id.zip(to.leader_node).map(|(id, node)| member(id, &node)))
+            }
+            Err(error) => {
+                tracing::debug!(shard = self.shard, %error, "a proposal was not taken");
+                Err(None)
+            }
+        }
+    }
+
+    pub async fn barrier_index(&self) -> Result<u64, Option<Member>> {
+        let barrier = self.raft.ensure_linearizable(ReadPolicy::ReadIndex);
+        match tokio::time::timeout(TIME_FOR_BARRIER, barrier).await {
+            Err(_) => Err(None),
+            Ok(Ok(id)) => Ok(id.index()),
+            Ok(Err(error)) => Err(error
+                .forward_to_leader()
+                .and_then(|to| to.leader_id.zip(to.leader_node.clone()))
+                .map(|(id, node)| member(id, &node))),
+        }
+    }
+
+    async fn pass_barrier(&self) -> Result<(), String> {
+        let mut leader = match self.barrier_index().await {
+            Ok(_) => return Ok(()),
+            Err(leader) => leader.or_else(|| self.leader()),
+        };
+        for _ in 0..3 {
+            let Some(to) = leader.take().filter(|to| to.id != self.own) else {
+                return Err(format!("shard {} has no leader right now", self.shard));
+            };
+            let ask = Ask::Barrier(self.shard);
+            let reply = self
+                .links
+                .ask(&to.address, Lane::Quick, &ask, TIME_FOR_BARRIER)
+                .await
+                .map_err(|e| e.to_string())?;
+            match reply {
+                Reply::Barrier(index) => {
+                    return self
+                        .raft
+                        .wait(Some(TIME_TO_APPLY))
+                        .applied_index_at_least(Some(index), "a read")
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+                Reply::Elsewhere(hint) => leader = hint,
+                other => return Err(format!("unexpected answer: {other:?}")),
+            }
+        }
+        Err(format!("shard {} keeps changing its leader", self.shard))
+    }
+
+    pub async fn catch_up(self: &Arc<Self>) -> Result<(), StorageError> {
+        let (told, heard) = oneshot::channel();
+        let start = {
+            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.waiting.push(told);
+            !std::mem::replace(&mut gate.busy, true)
+        };
+        if start {
+            let own = Arc::clone(self);
+            tokio::spawn(async move { own.let_through().await });
+        }
+        heard.await.map_err(unavailable)?.map_err(unavailable)
+    }
+
+    async fn let_through(&self) {
+        loop {
+            let waiting = {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if gate.waiting.is_empty() {
+                    gate.busy = false;
+                    return;
+                }
+                std::mem::take(&mut gate.waiting)
+            };
+            let outcome = self.pass_barrier().await;
+            for told in waiting {
+                drop(told.send(outcome.clone()));
+            }
+        }
+    }
+
+    fn keeps_up(&self, node: NodeId) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let answered = metrics.heartbeat.as_ref().and_then(|all| all.get(&node).copied().flatten());
+        let stored = metrics.replication.as_ref().and_then(|all| all.get(&node).copied().flatten());
+        let behind = metrics
+            .last_log_index
+            .unwrap_or(0)
+            .saturating_sub(stored.map_or(0, |id| id.index));
+        answered.is_some_and(|at| at.elapsed() < ANSWERED_LATELY) && behind <= CLOSE_BEHIND
+    }
+
+    pub async fn hand_over_to(&self, to: &Member) -> Result<bool, StorageError> {
+        if !self.keeps_up(to.id) {
+            return Ok(false);
+        }
+        let ask = Ask::MayLead(self.shard);
+        let answer = self.links.ask(&to.address, Lane::Quick, &ask, ANSWERED_LATELY).await;
+        if !matches!(answer, Ok(Reply::Done)) {
+            return Ok(false);
+        }
+        self.raft.trigger().transfer_leader(to.id).await.map_err(unavailable)?;
+        Ok(true)
+    }
+
+    pub async fn hand_over(&self) -> Result<bool, StorageError> {
+        for member in self.shape().voters.into_iter().filter(|member| member.id != self.own) {
+            if self.hand_over_to(&member).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn change(&self, change: ChangeMembers<NodeId, BasicNode>) -> Result<(), StorageError> {
+        self.raft.change_membership(change, true).await.map_err(unavailable).map(|_| ())
+    }
+
+    pub async fn reshape(&self, wanted: &Shape) -> Result<(), StorageError> {
+        let _only = self
+            .shaping
+            .try_lock()
+            .map_err(|_| StorageError::Conflict("it is already being moved".to_string()))?;
+        let now = self.shape();
+        let known: BTreeMap<NodeId, &Member> =
+            now.voters.iter().chain(&now.learners).map(|member| (member.id, member)).collect();
+        let stay: BTreeMap<NodeId, &Member> =
+            wanted.voters.iter().chain(&wanted.learners).map(|member| (member.id, member)).collect();
+        for member in stay.values().filter(|member| !known.contains_key(&member.id)) {
+            self.raft
+                .add_learner(member.id, BasicNode::new(&member.address), false)
+                .await
+                .map_err(unavailable)?;
+        }
+        let moved: BTreeMap<NodeId, BasicNode> = stay
+            .values()
+            .filter(|member| known.get(&member.id).is_some_and(|held| held != *member))
+            .map(|member| (member.id, BasicNode::new(&member.address)))
+            .collect();
+        if !moved.is_empty() {
+            self.change(ChangeMembers::SetNodes(moved)).await?;
+        }
+        let voters: BTreeSet<NodeId> = wanted.voters.iter().map(|member| member.id).collect();
+        let current: BTreeSet<NodeId> = now.voters.iter().map(|member| member.id).collect();
+        if voters != current {
+            let are_ready = voters.iter().all(|id| *id == self.own || self.keeps_up(*id));
+            if are_ready && !voters.is_empty() {
+                self.change(ChangeMembers::ReplaceAllVoters(voters.clone())).await?;
+            }
+        }
+        let leaving: BTreeSet<NodeId> = self
+            .shape()
+            .learners
+            .iter()
+            .map(|member| member.id)
+            .filter(|id| !stay.contains_key(id))
+            .collect();
+        if !leaving.is_empty() {
+            self.change(ChangeMembers::RemoveNodes(leaving)).await?;
+        }
+        if let Some(leader) = wanted.leader
+            && self.leads()
+            && leader != self.own
+            && let Some(leader) = self.shape().voters.iter().find(|member| member.id == leader)
+        {
+            self.hand_over_to(leader).await?;
+        }
+        Ok(())
+    }
+
+}

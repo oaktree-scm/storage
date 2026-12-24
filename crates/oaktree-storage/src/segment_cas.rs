@@ -1,0 +1,1339 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use oaktree_core::{BlobDescriptor, Changeset, ChunkerParams, FastCdcChunker};
+use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use crate::StorageError;
+use crate::scrub::Health;
+use crate::source::{Copies, Upstream};
+use crate::pack_format::{
+    FRAME_HEADER_BYTES, FrameHeader, INDEX_RECORD_BYTES, IndexRecord, IndexSlot,
+    decode_index_prefix, encode_frame_header, encode_index_record, parse_frame_header, scan_pack,
+};
+
+const PACKED_LEVEL: i32 = 3;
+const FORMAT_FILE: &str = "FORMAT";
+const FORMAT_TAG: &str = "oak-pack-2\n";
+pub const LOCK_FILE: &str = "LOCK";
+const QUARANTINE_DIR: &str = "quarantine";
+const FIRST_SEGMENT: u32 = 1;
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+type EncodedPayload = (Vec<u8>, bool);
+type PreparedBatchItem = (ObjectId, ObjectKind, u32, Option<EncodedPayload>);
+type EncodedObject = (ObjectId, ObjectKind, u32, Vec<u8>, bool);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectKind {
+    Chunk,
+    BlobDescriptor,
+    Changeset,
+    TreeNode,
+    Derived,
+}
+
+impl ObjectKind {
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Chunk => 1,
+            Self::BlobDescriptor => 2,
+            Self::Changeset => 3,
+            Self::TreeNode => 4,
+            Self::Derived => 5,
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Result<Self, StorageError> {
+        match tag {
+            1 => Ok(Self::Chunk),
+            2 => Ok(Self::BlobDescriptor),
+            3 => Ok(Self::Changeset),
+            4 => Ok(Self::TreeNode),
+            5 => Ok(Self::Derived),
+            _ => Err(StorageError::CorruptFrame(format!("invalid object kind tag: {tag}"))),
+        }
+    }
+
+    pub const fn hash_domain(self) -> HashDomain {
+        match self {
+            Self::Chunk => HashDomain::Chunk,
+            Self::BlobDescriptor => HashDomain::Blob,
+            Self::Changeset => HashDomain::Changeset,
+            Self::TreeNode => HashDomain::Tree,
+            Self::Derived => HashDomain::Derived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SegmentCasConfig {
+    pub zstd_level: i32,
+    pub shard_count: usize,
+    pub max_object_bytes: usize,
+    pub max_segment_bytes: u64,
+    pub sync_writes: bool,
+    pub min_free_bytes: u64,
+    pub lock_wait_ms: u64,
+    pub chunker: ChunkerParams,
+}
+
+impl Default for SegmentCasConfig {
+    fn default() -> Self {
+        Self {
+            zstd_level: 1,
+            shard_count: 64,
+            max_object_bytes: 64 * 1024 * 1024,
+            max_segment_bytes: 1024 * 1024 * 1024,
+            sync_writes: true,
+            min_free_bytes: 64 * 1024 * 1024,
+            lock_wait_ms: 10_000,
+            chunker: ChunkerParams::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawCasWireFrame {
+    pub id: ObjectId,
+    pub kind: ObjectKind,
+    pub raw_len: u32,
+    pub compressed: bool,
+    pub payload: Vec<u8>,
+}
+
+impl RawCasWireFrame {
+    pub fn plain(kind: ObjectKind, payload: Vec<u8>) -> Self {
+        Self {
+            id: hash_domain(kind.hash_domain(), &payload),
+            kind,
+            raw_len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            compressed: false,
+            payload,
+        }
+    }
+}
+
+impl RawCasWireFrame {
+    pub fn packed(kind: ObjectKind, raw: &[u8]) -> Result<Self, StorageError> {
+        let (payload, compressed) = encode_payload(raw, PACKED_LEVEL)?;
+        Ok(Self {
+            id: hash_domain(kind.hash_domain(), raw),
+            kind,
+            raw_len: u32::try_from(raw.len()).unwrap_or(u32::MAX),
+            compressed,
+            payload,
+        })
+    }
+
+    pub fn unpacked(&self) -> Result<Vec<u8>, StorageError> {
+        let raw = match self.compressed {
+            true => decode_zstd_bounded(&self.payload, self.raw_len as usize)?,
+            false => self.payload.clone(),
+        };
+        let actual = hash_domain(self.kind.hash_domain(), &raw);
+        if actual == self.id {
+            Ok(raw)
+        } else {
+            Err(StorageError::IntegrityMismatch {
+                expected: self.id,
+                actual,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredObject {
+    pub id: ObjectId,
+    pub kind: ObjectKind,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagedRange {
+    pub segment: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub objects_reindexed: usize,
+    pub damaged_ranges: Vec<DamagedRange>,
+    pub quarantined_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    pub verified_objects: usize,
+    pub damaged_objects: Vec<ObjectId>,
+    pub damaged_ranges: Vec<DamagedRange>,
+}
+
+impl IntegrityReport {
+    pub fn is_intact(&self) -> bool {
+        self.damaged_objects.is_empty() && self.damaged_ranges.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    segment: u32,
+    offset: u64,
+    header: FrameHeader,
+}
+
+#[repr(align(64))]
+struct AlignedIndexShard {
+    entries: RwLock<HashMap<ObjectId, IndexEntry>>,
+}
+
+impl AlignedIndexShard {
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+struct Segment {
+    pack: Arc<File>,
+    index: File,
+    pack_len: u64,
+    index_len: u64,
+}
+
+struct WriteState {
+    active: u32,
+    segment: Segment,
+    sealed_bytes: u64,
+    appended: u64,
+    unpublished: Vec<(ObjectId, IndexEntry)>,
+    failed: Option<String>,
+}
+
+pub struct SegmentCas {
+    root: PathBuf,
+    config: SegmentCasConfig,
+    shard_mask: usize,
+    shards: Vec<AlignedIndexShard>,
+    packs: RwLock<HashMap<u32, Arc<File>>>,
+    writer: Mutex<WriteState>,
+    durable: Mutex<u64>,
+    recovery: RecoveryReport,
+    upstream: Upstream,
+    copies: OnceLock<Arc<dyn Copies>>,
+    condemned: Mutex<HashMap<ObjectId, Instant>>,
+    health: Health,
+    collecting: Mutex<()>,
+    _lock: File,
+}
+
+impl SegmentCas {
+    pub fn open(root: impl AsRef<Path>, mut config: SegmentCasConfig) -> Result<Self, StorageError> {
+        let root_path = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root_path)?;
+        config.shard_count = config.shard_count.next_power_of_two().clamp(4, 1024);
+        let shard_mask = config.shard_count - 1;
+        let lock = acquire_exclusive_lock(&root_path, Duration::from_millis(config.lock_wait_ms))?;
+        ensure_format(&root_path)?;
+
+        let shards: Vec<AlignedIndexShard> = (0..config.shard_count)
+            .map(|_| AlignedIndexShard::new())
+            .collect();
+        let mut recovery = RecoveryReport::default();
+        let mut packs = HashMap::new();
+        let mut numbers = list_segments(&root_path)?;
+        if numbers.is_empty() {
+            numbers.push(FIRST_SEGMENT);
+        }
+        let mut sealed_bytes = 0u64;
+        let mut active: Option<(u32, Segment)> = None;
+        for number in numbers {
+            if let Some((_, previous)) = active.take() {
+                sealed_bytes = sealed_bytes.saturating_add(previous.pack_len);
+            }
+            let segment = open_segment(&root_path, number, &config, &mut recovery, |id, entry| {
+                let shard = &shards[shard_index(id, shard_mask)];
+                shard
+                    .entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(*id, entry);
+            })?;
+            packs.insert(number, Arc::clone(&segment.pack));
+            active = Some((number, segment));
+        }
+        sync_dir(&root_path)?;
+        let (active, segment) = active.ok_or_else(|| {
+            StorageError::CorruptFrame("segment store has no active segment".to_string())
+        })?;
+
+        Ok(Self {
+            root: root_path,
+            config,
+            shard_mask,
+            shards,
+            packs: RwLock::new(packs),
+            writer: Mutex::new(WriteState {
+                active,
+                segment,
+                sealed_bytes,
+                appended: 0,
+                unpublished: Vec::new(),
+                failed: None,
+            }),
+            durable: Mutex::new(0),
+            recovery,
+            upstream: Upstream::default(),
+            copies: OnceLock::new(),
+            condemned: Mutex::default(),
+            health: Health::default(),
+            collecting: Mutex::default(),
+            _lock: lock,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config(&self) -> &SegmentCasConfig {
+        &self.config
+    }
+
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    pub fn contains(&self, id: &ObjectId) -> bool {
+        self.entry_for(id).is_some()
+    }
+
+    pub fn copy_to(&self, copies: Arc<dyn Copies>) -> bool {
+        self.copies.set(copies).is_ok()
+    }
+
+    pub fn spares(&self, held: &[ObjectId]) -> Result<Vec<ObjectId>, StorageError> {
+        self.copies.get().map_or(Ok(Vec::new()), |copies| copies.spares(held))
+    }
+
+    pub fn is_safe(&self, id: &ObjectId) -> bool {
+        match self.copies.get() {
+            Some(copies) => self.contains(id) && copies.kept_lately(id),
+            None => self.is_wanted_here(id),
+        }
+    }
+
+    pub fn is_wanted_here(&self, id: &ObjectId) -> bool {
+        self.contains(id) && !self.condemned().contains_key(id) && !self.health.is_damaged(id)
+    }
+
+    pub fn can_reach(&self, id: &ObjectId) -> bool {
+        self.contains(id) || self.upstream.has_peers()
+    }
+
+    pub fn holds(&self, id: &ObjectId) -> Result<bool, StorageError> {
+        match self.bring(std::slice::from_ref(id)) {
+            Ok(()) => Ok(self.contains(id)),
+            Err(StorageError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn condemned(&self) -> MutexGuard<'_, HashMap<ObjectId, Instant>> {
+        self.condemned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn own_health(&self) -> &Health {
+        &self.health
+    }
+
+    pub(crate) fn ids_of_shard(&self, number: usize) -> Option<Vec<ObjectId>> {
+        let shard = self.shards.get(number)?;
+        let entries = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+        Some(entries.keys().copied().collect())
+    }
+
+    pub fn ids(&self) -> Vec<ObjectId> {
+        (0..self.shards.len()).filter_map(|number| self.ids_of_shard(number)).flatten().collect()
+    }
+
+    fn entry_for(&self, id: &ObjectId) -> Option<IndexEntry> {
+        self.shard_for(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.entries.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    pub fn total_stored_bytes(&self) -> u64 {
+        let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sealed_bytes.saturating_add(guard.segment.pack_len)
+    }
+
+    pub fn put(&self, kind: ObjectKind, raw: &[u8]) -> Result<ObjectId, StorageError> {
+        if raw.len() > self.config.max_object_bytes {
+            return Err(StorageError::SizeLimitExceeded {
+                size: raw.len(),
+                max: self.config.max_object_bytes,
+            });
+        }
+        let id = hash_domain(kind.hash_domain(), raw);
+        if self.is_safe(&id) {
+            return Ok(id);
+        }
+        let (payload, compressed) = encode_payload(raw, self.config.zstd_level)?;
+        self.commit_encoded_batch(&[(id, kind, raw.len() as u32, payload, compressed)])?;
+        Ok(id)
+    }
+
+    pub fn put_verified(
+        &self,
+        kind: ObjectKind,
+        expected_id: ObjectId,
+        raw: &[u8],
+    ) -> Result<(), StorageError> {
+        if raw.len() > self.config.max_object_bytes {
+            return Err(StorageError::SizeLimitExceeded {
+                size: raw.len(),
+                max: self.config.max_object_bytes,
+            });
+        }
+        let actual = hash_domain(kind.hash_domain(), raw);
+        if !actual.ct_eq(&expected_id) {
+            return Err(StorageError::IntegrityMismatch {
+                expected: expected_id,
+                actual,
+            });
+        }
+        if self.is_safe(&expected_id) {
+            return Ok(());
+        }
+        let (payload, compressed) = encode_payload(raw, self.config.zstd_level)?;
+        self.commit_encoded_batch(&[(expected_id, kind, raw.len() as u32, payload, compressed)])
+    }
+
+    pub fn put_batch(&self, items: &[(ObjectKind, Vec<u8>)]) -> Result<Vec<ObjectId>, StorageError> {
+        for (_, data) in items {
+            if data.len() > self.config.max_object_bytes {
+                return Err(StorageError::SizeLimitExceeded {
+                    size: data.len(),
+                    max: self.config.max_object_bytes,
+                });
+            }
+        }
+
+        let level = self.config.zstd_level;
+        let prepared: Result<Vec<PreparedBatchItem>, StorageError> =
+            if items.len() >= 4 {
+                items
+                    .par_iter()
+                    .map(|(kind, data)| {
+                        let id = hash_domain(kind.hash_domain(), data);
+                        if self.is_safe(&id) {
+                            Ok((id, *kind, data.len() as u32, None))
+                        } else {
+                            let enc = encode_payload(data, level)?;
+                            Ok((id, *kind, data.len() as u32, Some(enc)))
+                        }
+                    })
+                    .collect()
+            } else {
+                items
+                    .iter()
+                    .map(|(kind, data)| {
+                        let id = hash_domain(kind.hash_domain(), data);
+                        if self.is_safe(&id) {
+                            Ok((id, *kind, data.len() as u32, None))
+                        } else {
+                            let enc = encode_payload(data, level)?;
+                            Ok((id, *kind, data.len() as u32, Some(enc)))
+                        }
+                    })
+                    .collect()
+            };
+
+        let prepared = prepared?;
+        let mut ids = Vec::with_capacity(prepared.len());
+        let mut to_commit = Vec::new();
+        for (id, kind, raw_len, maybe_enc) in prepared {
+            ids.push(id);
+            if let Some((payload, compressed)) = maybe_enc {
+                to_commit.push((id, kind, raw_len, payload, compressed));
+            }
+        }
+        if !to_commit.is_empty() {
+            self.commit_encoded_batch(&to_commit)?;
+        }
+        Ok(ids)
+    }
+
+    fn find(&self, id: &ObjectId) -> Result<(IndexEntry, Arc<File>), StorageError> {
+        let mut missing = 0;
+        for _ in 0..3 {
+            let entry = self.entry_for(id).ok_or(StorageError::NotFound(*id))?;
+            let packs = self.packs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(pack) = packs.get(&entry.segment) {
+                return Ok((entry, Arc::clone(pack)));
+            }
+            missing = entry.segment;
+        }
+        Err(StorageError::CorruptFrame(format!("segment {missing} is missing")))
+    }
+
+    fn read_payload(&self, id: &ObjectId) -> Result<(FrameHeader, Vec<u8>), StorageError> {
+        let (entry, pack) = self.find(id)?;
+        let expected = entry.header;
+        if expected.raw_len as usize > self.config.max_object_bytes
+            || expected.stored_len as usize > self.config.max_object_bytes + 4096
+        {
+            return Err(StorageError::SizeLimitExceeded {
+                size: expected.raw_len as usize,
+                max: self.config.max_object_bytes,
+            });
+        }
+        let mut frame = vec![0u8; expected.frame_len() as usize];
+        pack.read_exact_at(&mut frame, entry.offset)?;
+        let header = parse_frame_header(&frame)
+            .ok_or_else(|| StorageError::CorruptFrame("frame header is damaged".to_string()))?;
+        if header != expected {
+            return Err(StorageError::CorruptFrame(
+                "frame header does not match its index record".to_string(),
+            ));
+        }
+        let payload = frame.split_off(FRAME_HEADER_BYTES);
+        if crc32fast::hash(&payload) != header.payload_crc {
+            return Err(StorageError::CorruptFrame("frame payload is damaged".to_string()));
+        }
+        Ok((header, payload))
+    }
+
+    pub fn upstream(&self) -> &Upstream {
+        &self.upstream
+    }
+
+    pub fn bring(&self, ids: &[ObjectId]) -> Result<(), StorageError> {
+        self.upstream.bring(
+            ids,
+            |id| self.contains(id),
+            |frames| self.receive(frames),
+        )
+    }
+
+    fn bring_again(&self, id: &ObjectId) -> Result<(), StorageError> {
+        self.upstream.bring(
+            std::slice::from_ref(id),
+            |id| self.is_wanted_here(id),
+            |frames| self.receive(frames),
+        )
+    }
+
+    pub fn bring_blobs(&self, blobs: &[ObjectId]) -> Result<(), StorageError> {
+        if self.upstream.source().is_none() {
+            return Ok(());
+        }
+        self.bring(blobs)?;
+        let mut parts = Vec::new();
+        for blob in blobs {
+            parts.extend(self.blob_descriptor(blob)?.chunk_ids());
+        }
+        self.bring(&parts)
+    }
+
+    fn healing<T>(
+        &self,
+        id: &ObjectId,
+        read: impl Fn() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        self.bring(std::slice::from_ref(id))?;
+        let error = match read() {
+            Err(error) if error.is_damage() => error,
+            outcome => return outcome,
+        };
+        let is_news = self.health.suspect(id);
+        let has_copies = self.upstream.source().is_some();
+        if has_copies && self.bring_again(id).is_ok() && let Ok(healed) = read() {
+            self.health.note_healed();
+            return Ok(healed);
+        }
+        if is_news {
+            tracing::error!(%id, %error, has_copies, "an object is damaged and could not be replaced");
+        }
+        Err(error)
+    }
+
+    pub fn forget(&self, id: &ObjectId) -> bool {
+        let mut entries = self.shard_for(id).entries.write().unwrap_or_else(|e| e.into_inner());
+        entries.remove(id).is_some()
+    }
+
+    pub fn get(&self, id: &ObjectId) -> Result<StoredObject, StorageError> {
+        self.healing(id, || self.get_here(id))
+    }
+
+    fn get_here(&self, id: &ObjectId) -> Result<StoredObject, StorageError> {
+        let (header, payload) = self.read_payload(id)?;
+        let raw = if header.compressed {
+            decode_zstd_bounded(&payload, header.raw_len as usize)?
+        } else {
+            payload
+        };
+        if raw.len() != header.raw_len as usize {
+            return Err(StorageError::CorruptFrame("decoded length mismatch".to_string()));
+        }
+        let verified_id = hash_domain(header.kind.hash_domain(), &raw);
+        if !verified_id.ct_eq(id) {
+            return Err(StorageError::IntegrityMismatch {
+                expected: *id,
+                actual: verified_id,
+            });
+        }
+        Ok(StoredObject {
+            id: *id,
+            kind: header.kind,
+            data: raw,
+        })
+    }
+
+    pub fn encode_blob(&self, data: &[u8]) -> (ObjectId, Vec<(ObjectKind, Vec<u8>)>) {
+        encode_blob(self.config.chunker, data)
+    }
+
+    pub fn put_blob_bytes(&self, data: &[u8]) -> Result<ObjectId, StorageError> {
+        let (blob_id, objects) = self.encode_blob(data);
+        if !self.is_safe(&blob_id) {
+            self.put_batch(&objects)?;
+        }
+        Ok(blob_id)
+    }
+
+    pub fn blob_descriptor(&self, blob_id: &ObjectId) -> Result<BlobDescriptor, StorageError> {
+        let object = self.get(blob_id)?;
+        if object.kind != ObjectKind::BlobDescriptor {
+            return Err(StorageError::CorruptFrame("expected blob descriptor kind".to_string()));
+        }
+        Ok(BlobDescriptor::decode_canonical(&object.data)?)
+    }
+
+    pub fn blob_size(&self, blob_id: &ObjectId) -> Result<u64, StorageError> {
+        Ok(self.blob_descriptor(blob_id)?.total_size())
+    }
+
+    pub fn get_blob_bytes(&self, blob_id: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        let desc = self.blob_descriptor(blob_id)?;
+        if desc.total_size() > (self.config.max_object_bytes as u64).saturating_mul(16) {
+            return Err(StorageError::SizeLimitExceeded {
+                size: desc.total_size() as usize,
+                max: self.config.max_object_bytes * 16,
+            });
+        }
+        let mut assembled = Vec::with_capacity(desc.total_size() as usize);
+        self.read_blob(blob_id, &mut |part| assembled.extend_from_slice(part))?;
+        Ok(assembled)
+    }
+
+    pub fn read_blob(
+        &self,
+        blob_id: &ObjectId,
+        each: &mut dyn FnMut(&[u8]),
+    ) -> Result<u64, StorageError> {
+        let slices = match self.blob_descriptor(blob_id)? {
+            BlobDescriptor::Inline { chunk_id, size } => vec![(chunk_id, size)],
+            BlobDescriptor::Chunked { chunks, .. } => {
+                chunks.iter().map(|c| (c.chunk_id, u64::from(c.len))).collect()
+            }
+        };
+        self.bring(&slices.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        let mut total = 0;
+        for (id, expected) in slices {
+            let chunk = self.get(&id)?;
+            if chunk.data.len() as u64 != expected {
+                return Err(StorageError::CorruptFrame("blob part has the wrong size".to_string()));
+            }
+            total += expected;
+            each(&chunk.data);
+        }
+        Ok(total)
+    }
+
+    pub fn put_changeset(&self, cs: &Changeset) -> Result<ObjectId, StorageError> {
+        self.put(ObjectKind::Changeset, &cs.encode_canonical())
+    }
+
+    pub fn get_changeset(&self, id: &ObjectId) -> Result<Changeset, StorageError> {
+        let obj = self.get(id)?;
+        if obj.kind != ObjectKind::Changeset {
+            return Err(StorageError::CorruptFrame("expected changeset object kind".to_string()));
+        }
+        Ok(Changeset::decode_canonical(&obj.data)?)
+    }
+
+    pub fn find_by_prefix(&self, hex_prefix: &str, limit: usize) -> Vec<ObjectId> {
+        let mut found = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+            found.extend(
+                guard
+                    .keys()
+                    .filter(|id| id.to_hex().starts_with(hex_prefix))
+                    .copied(),
+            );
+            if found.len() >= limit {
+                break;
+            }
+        }
+        found.truncate(limit);
+        found
+    }
+
+    pub fn check_integrity(&self) -> IntegrityReport {
+        let ids = self.ids();
+        let mut damaged_objects: Vec<ObjectId> = ids
+            .par_iter()
+            .filter(|id| self.get_here(id).is_err())
+            .copied()
+            .collect();
+        damaged_objects.sort_unstable();
+        IntegrityReport {
+            verified_objects: ids.len() - damaged_objects.len(),
+            damaged_objects,
+            damaged_ranges: self.recovery.damaged_ranges.clone(),
+        }
+    }
+
+    pub fn verify_all_objects(&self) -> Result<usize, StorageError> {
+        let report = self.check_integrity();
+        match report.damaged_objects.first() {
+            Some(id) => Err(StorageError::CorruptFrame(format!(
+                "{} damaged objects, first {id}",
+                report.damaged_objects.len()
+            ))),
+            None => Ok(report.verified_objects),
+        }
+    }
+
+    pub fn get_raw_wire_frame(&self, id: &ObjectId) -> Result<RawCasWireFrame, StorageError> {
+        self.healing(id, || self.frame_here(id))
+    }
+
+    pub fn frame_here(&self, id: &ObjectId) -> Result<RawCasWireFrame, StorageError> {
+        let (header, payload) = self.read_payload(id)?;
+        Ok(RawCasWireFrame {
+            id: *id,
+            kind: header.kind,
+            raw_len: header.raw_len,
+            compressed: header.compressed,
+            payload,
+        })
+    }
+
+    pub fn put_raw_wire_frame_verified(&self, frame: &RawCasWireFrame) -> Result<(), StorageError> {
+        self.put_raw_wire_batch_verified(std::slice::from_ref(frame))
+    }
+
+    pub fn put_raw_wire_batch_verified(
+        &self,
+        frames: &[RawCasWireFrame],
+    ) -> Result<(), StorageError> {
+        let fresh = self.verify(frames, |id| self.is_safe(id))?;
+        if fresh.is_empty() { Ok(()) } else { self.commit_encoded_batch(&fresh) }
+    }
+
+    pub fn receive(&self, frames: &[RawCasWireFrame]) -> Result<(), StorageError> {
+        let fresh = self.verify(frames, |id| self.is_wanted_here(id))?;
+        if fresh.is_empty() { Ok(()) } else { self.store(&fresh) }
+    }
+
+    fn verify(
+        &self,
+        frames: &[RawCasWireFrame],
+        is_known: impl Fn(&ObjectId) -> bool + Sync,
+    ) -> Result<Vec<EncodedObject>, StorageError> {
+        let max_bytes = self.config.max_object_bytes;
+        let verified: Result<Vec<Option<EncodedObject>>, StorageError> =
+            frames
+                .par_iter()
+                .map(|f| {
+                    if f.raw_len as usize > max_bytes || f.payload.len() > max_bytes + 4096 {
+                        return Err(StorageError::SizeLimitExceeded {
+                            size: (f.raw_len as usize).max(f.payload.len()),
+                            max: max_bytes,
+                        });
+                    }
+                    let decoded = if f.compressed {
+                        decode_zstd_bounded(&f.payload, f.raw_len as usize)?
+                    } else {
+                        if f.payload.len() != f.raw_len as usize {
+                            return Err(StorageError::CorruptFrame(
+                                "uncompressed wire frame length mismatch".to_string(),
+                            ));
+                        }
+                        f.payload.clone()
+                    };
+                    if decoded.len() != f.raw_len as usize {
+                        return Err(StorageError::CorruptFrame(
+                            "wire frame length does not match its contents".to_string(),
+                        ));
+                    }
+                    let actual = hash_domain(f.kind.hash_domain(), &decoded);
+                    if !actual.ct_eq(&f.id) {
+                        return Err(StorageError::IntegrityMismatch {
+                            expected: f.id,
+                            actual,
+                        });
+                    }
+                    if is_known(&f.id) {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        f.id,
+                        f.kind,
+                        f.raw_len,
+                        f.payload.clone(),
+                        f.compressed,
+                    )))
+                })
+                .collect();
+
+        Ok(verified?.into_iter().flatten().collect())
+    }
+
+    fn shard_for(&self, id: &ObjectId) -> &AlignedIndexShard {
+        &self.shards[shard_index(id, self.shard_mask)]
+    }
+
+    fn commit_encoded_batch(&self, batch: &[EncodedObject]) -> Result<(), StorageError> {
+        if let Some(copies) = self.copies.get() {
+            let frames: Vec<RawCasWireFrame> = batch
+                .iter()
+                .map(|(id, kind, raw_len, payload, compressed)| RawCasWireFrame {
+                    id: *id,
+                    kind: *kind,
+                    raw_len: *raw_len,
+                    compressed: *compressed,
+                    payload: payload.clone(),
+                })
+                .collect();
+            copies.keep(&frames)?;
+        }
+        self.store(batch)
+    }
+
+    fn store(&self, batch: &[EncodedObject]) -> Result<(), StorageError> {
+        let incoming: u64 = batch
+            .iter()
+            .map(|(_, _, _, payload, _)| payload.len() as u64 + FRAME_HEADER_BYTES as u64)
+            .sum();
+        ensure_free_space(&self.root, incoming, self.config.min_free_bytes)?;
+        let is_new = |id: &ObjectId| {
+            let mut condemned = self.condemned();
+            let is_new = self.health.mark_whole(id) || !self.contains(id);
+            condemned.remove(id);
+            is_new
+        };
+        let ticket = self.append_frames(batch, is_new)?;
+        match ticket {
+            Some(ticket) => self.make_durable(ticket),
+            None => Ok(()),
+        }
+    }
+
+    fn append_frames(
+        &self,
+        batch: &[EncodedObject],
+        is_wanted: impl Fn(&ObjectId) -> bool,
+    ) -> Result<Option<u64>, StorageError> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &writer.failed {
+            return Err(StorageError::StoreUnavailable(reason.clone()));
+        }
+        if writer.segment.pack_len >= self.config.max_segment_bytes {
+            self.rotate_segment(&mut writer)?;
+        }
+        let segment = writer.active;
+        let start = writer.segment.pack_len;
+        let mut offset = start;
+        let mut buf = Vec::new();
+        let mut added = Vec::with_capacity(batch.len());
+        for (id, kind, raw_len, payload, compressed) in batch {
+            if !is_wanted(id) {
+                continue;
+            }
+            let header = FrameHeader {
+                id: *id,
+                kind: *kind,
+                compressed: *compressed,
+                raw_len: *raw_len,
+                stored_len: payload.len() as u32,
+                payload_crc: crc32fast::hash(payload),
+            };
+            buf.extend_from_slice(&encode_frame_header(&header));
+            buf.extend_from_slice(payload);
+            added.push((
+                *id,
+                IndexEntry {
+                    segment,
+                    offset,
+                    header,
+                },
+            ));
+            offset += header.frame_len();
+        }
+        if added.is_empty() {
+            return Ok(None);
+        }
+        writer.segment.pack.write_all_at(&buf, start)?;
+        writer.segment.pack_len = offset;
+        writer.unpublished.append(&mut added);
+        writer.appended += 1;
+        Ok(Some(writer.appended))
+    }
+
+    fn make_durable(&self, ticket: u64) -> Result<(), StorageError> {
+        let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+        if *durable >= ticket {
+            return Ok(());
+        }
+        let (covered, pack, ready) = {
+            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = &writer.failed {
+                return Err(StorageError::StoreUnavailable(reason.clone()));
+            }
+            (
+                writer.appended,
+                Arc::clone(&writer.segment.pack),
+                std::mem::take(&mut writer.unpublished),
+            )
+        };
+        let synced = self.sync_pack(&pack);
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(reason) = synced {
+            writer.failed = Some(reason.clone());
+            return Err(StorageError::StoreUnavailable(reason));
+        }
+        self.publish(&mut writer, &ready);
+        *durable = covered;
+        Ok(())
+    }
+
+    fn sync_pack(&self, pack: &File) -> Result<(), String> {
+        if !self.config.sync_writes {
+            return Ok(());
+        }
+        pack.sync_data()
+            .map_err(|e| format!("disk sync failed, reopen the store to recover: {e}"))
+    }
+
+    fn publish(&self, writer: &mut WriteState, ready: &[(ObjectId, IndexEntry)]) {
+        let mut buf = Vec::with_capacity(ready.len() * INDEX_RECORD_BYTES);
+        for (_, entry) in ready.iter().filter(|(_, e)| e.segment == writer.active) {
+            buf.extend_from_slice(&encode_index_record(&IndexRecord {
+                offset: entry.offset,
+                len: entry.header.frame_len(),
+                slot: IndexSlot::Object(entry.header),
+            }));
+        }
+        let index_len = writer.segment.index_len;
+        if writer.segment.index.write_all_at(&buf, index_len).is_ok() {
+            writer.segment.index_len += buf.len() as u64;
+        }
+        for (id, entry) in ready {
+            self.shard_for(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*id, *entry);
+        }
+    }
+
+    pub(crate) fn begin_collecting(&self) -> MutexGuard<'_, ()> {
+        self.collecting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn condemn(
+        &self,
+        unwanted: &HashSet<ObjectId>,
+        grace: Duration,
+    ) -> (usize, Vec<ObjectId>) {
+        let mut condemned = self.condemned();
+        condemned.retain(|id, _| unwanted.contains(id));
+        for id in unwanted {
+            condemned.entry(*id).or_insert_with(Instant::now);
+        }
+        let over = |since: &Instant| since.elapsed() >= grace;
+        let dead = condemned.iter().filter(|(_, since)| over(since)).map(|(id, _)| *id).collect();
+        (condemned.len(), dead)
+    }
+
+    pub(crate) fn drop_condemned(&self, id: &ObjectId) -> bool {
+        let mut condemned = self.condemned();
+        condemned.remove(id).is_some() && self.forget(id)
+    }
+
+    pub(crate) fn places(&self) -> Vec<(ObjectId, u32, u64)> {
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let entries = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+            all.extend(
+                entries.iter().map(|(id, own)| (*id, own.segment, own.header.frame_len())),
+            );
+        }
+        all
+    }
+
+    pub(crate) fn sealed_segments(&self) -> Result<Vec<(u32, u64)>, StorageError> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let packs = self.packs.read().unwrap_or_else(|e| e.into_inner());
+        packs
+            .iter()
+            .filter(|(number, _)| **number != writer.active)
+            .map(|(number, pack)| Ok((*number, pack.metadata()?.len())))
+            .collect()
+    }
+
+    pub(crate) fn rewrite(
+        &self,
+        frames: Vec<RawCasWireFrame>,
+        leaving: u32,
+    ) -> Result<(), StorageError> {
+        let batch: Vec<EncodedObject> = frames
+            .into_iter()
+            .map(|frame| (frame.id, frame.kind, frame.raw_len, frame.payload, frame.compressed))
+            .collect();
+        let is_there = |id: &ObjectId| self.entry_for(id).is_some_and(|own| own.segment == leaving);
+        match self.append_frames(&batch, is_there)? {
+            Some(ticket) => self.make_durable(ticket),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn drop_segment(&self, number: u32, size: u64) -> Result<(), StorageError> {
+        self.packs.write().unwrap_or_else(|e| e.into_inner()).remove(&number);
+        for path in [segment_path(&self.root, number, "oakpack"), segment_path(&self.root, number, "oakidx")] {
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.sealed_bytes = writer.sealed_bytes.saturating_sub(size);
+        sync_dir(&self.root)
+    }
+
+    fn rotate_segment(&self, writer: &mut WriteState) -> Result<(), StorageError> {
+        let pack = Arc::clone(&writer.segment.pack);
+        if let Err(reason) = self.sync_pack(&pack) {
+            writer.failed = Some(reason.clone());
+            return Err(StorageError::StoreUnavailable(reason));
+        }
+        let ready = std::mem::take(&mut writer.unpublished);
+        self.publish(writer, &ready);
+        let number = writer.active.checked_add(1).ok_or_else(|| {
+            StorageError::StoreUnavailable("segment numbers are exhausted".to_string())
+        })?;
+        let mut recovery = RecoveryReport::default();
+        let next = open_segment(&self.root, number, &self.config, &mut recovery, |_, _| {})?;
+        sync_dir(&self.root)?;
+        self.packs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(number, Arc::clone(&next.pack));
+        let previous = std::mem::replace(&mut writer.segment, next);
+        writer.sealed_bytes = writer.sealed_bytes.saturating_add(previous.pack_len);
+        writer.active = number;
+        Ok(())
+    }
+}
+
+fn shard_index(id: &ObjectId, mask: usize) -> usize {
+    let bytes = id.as_bytes();
+    let prefix = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]) as usize;
+    prefix & mask
+}
+
+fn acquire_exclusive_lock(root: &Path, wait: Duration) -> Result<File, StorageError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(LOCK_FILE))?;
+    wait_for_store(wait, || match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(StorageError::StoreBusy(root.display().to_string())),
+        Err(TryLockError::Error(e)) => Err(StorageError::Io(e)),
+    })?;
+    Ok(file)
+}
+
+pub(crate) fn wait_for_store<T>(
+    wait: Duration,
+    mut attempt: impl FnMut() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(StorageError::StoreBusy(_)) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+fn ensure_format(root: &Path) -> Result<(), StorageError> {
+    let path = root.join(FORMAT_FILE);
+    match fs::read_to_string(&path) {
+        Ok(tag) if tag == FORMAT_TAG => Ok(()),
+        Ok(tag) => Err(StorageError::UnsupportedFormat(format!(
+            "{} declares format {:?}, this build reads {:?}",
+            root.display(),
+            tag.trim(),
+            FORMAT_TAG.trim()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !list_segments(root)?.is_empty() {
+                return Err(StorageError::UnsupportedFormat(format!(
+                    "{} holds packs without a format marker; they were left untouched",
+                    root.display()
+                )));
+            }
+            write_file_atomic(&path, FORMAT_TAG.as_bytes())
+        }
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+pub fn encode_blob(
+    chunker: ChunkerParams,
+    data: &[u8],
+) -> (ObjectId, Vec<(ObjectKind, Vec<u8>)>) {
+    let (blob_id, descriptor, chunks) = FastCdcChunker::new(chunker).chunk_bytes(data);
+    let mut objects: Vec<(ObjectKind, Vec<u8>)> =
+        chunks.into_iter().map(|c| (ObjectKind::Chunk, c.data)).collect();
+    objects.push((ObjectKind::BlobDescriptor, descriptor.encode_canonical()));
+    (blob_id, objects)
+}
+
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    write_atomic(path, bytes, 0o666)
+}
+
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    write_atomic(path, bytes, 0o600)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StorageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut rnd = [0u8; 8];
+    oaktree_crypto::fill_random(&mut rnd)
+        .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(".{name}.{:016x}.tmp", u64::from_le_bytes(rnd)));
+    let fresh = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp);
+    let written = fresh.and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StorageError::Io(e));
+    }
+    sync_dir(parent)
+}
+
+pub fn sync_dir(path: &Path) -> Result<(), StorageError> {
+    Ok(File::open(path)?.sync_all()?)
+}
+
+fn segment_path(root: &Path, number: u32, extension: &str) -> PathBuf {
+    root.join(format!("seg_{number:08}.{extension}"))
+}
+
+fn list_segments(root: &Path) -> Result<Vec<u32>, StorageError> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("seg_"))
+            .and_then(|n| n.strip_suffix(".oakpack"))
+            .and_then(|n| n.parse::<u32>().ok());
+        out.extend(number);
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn open_segment(
+    root: &Path,
+    number: u32,
+    config: &SegmentCasConfig,
+    recovery: &mut RecoveryReport,
+    mut register: impl FnMut(&ObjectId, IndexEntry),
+) -> Result<Segment, StorageError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    let pack = options.open(segment_path(root, number, "oakpack"))?;
+    let mut index = options.open(segment_path(root, number, "oakidx"))?;
+    let pack_len = pack.metadata()?.len();
+
+    let mut raw_index = Vec::new();
+    index.read_to_end(&mut raw_index)?;
+    let (mut records, indexed_end) = decode_index_prefix(&raw_index, pack_len);
+    let trusted = records.len();
+
+    let max_stored = config.max_object_bytes as u64 + 4096;
+    let scan = scan_pack(&pack, indexed_end, pack_len, max_stored)?;
+    records.extend(scan.events.iter().map(|e| IndexRecord {
+        offset: e.offset,
+        len: e.len,
+        slot: e.slot,
+    }));
+
+    for (position, rec) in records.iter().enumerate() {
+        match rec.slot {
+            IndexSlot::Object(header) => {
+                recovery.objects_reindexed += usize::from(position >= trusted);
+                register(
+                    &header.id,
+                    IndexEntry {
+                        segment: number,
+                        offset: rec.offset,
+                        header,
+                    },
+                );
+            }
+            IndexSlot::Damage => recovery.damaged_ranges.push(DamagedRange {
+                segment: number,
+                offset: rec.offset,
+                len: rec.len,
+            }),
+        }
+    }
+
+    if scan.valid_end < pack_len {
+        let saved = quarantine_tail(root, number, &pack, scan.valid_end, pack_len)?;
+        recovery.quarantined_files.push(saved);
+        pack.set_len(scan.valid_end)?;
+        pack.sync_all()?;
+    }
+
+    let trusted_bytes = (trusted * INDEX_RECORD_BYTES) as u64;
+    let mut index_len = trusted_bytes;
+    if trusted < records.len() || trusted_bytes != raw_index.len() as u64 {
+        index.set_len(trusted_bytes)?;
+        let mut buf = Vec::with_capacity((records.len() - trusted) * INDEX_RECORD_BYTES);
+        for rec in &records[trusted..] {
+            buf.extend_from_slice(&encode_index_record(rec));
+        }
+        index.write_all_at(&buf, trusted_bytes)?;
+        index_len += buf.len() as u64;
+    }
+
+    Ok(Segment {
+        pack: Arc::new(pack),
+        index,
+        pack_len: scan.valid_end,
+        index_len,
+    })
+}
+
+fn quarantine_tail(
+    root: &Path,
+    number: u32,
+    pack: &File,
+    start: u64,
+    end: u64,
+) -> Result<PathBuf, StorageError> {
+    let dir = root.join(QUARANTINE_DIR);
+    fs::create_dir_all(&dir)?;
+    let mut attempt = 0u32;
+    let (path, mut out) = loop {
+        let path = dir.join(format!("seg_{number:08}_at_{start:016x}_{attempt}.bin"));
+        match File::create_new(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+    };
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut cursor = start;
+    while cursor < end {
+        let take = (end - cursor).min(buf.len() as u64) as usize;
+        pack.read_exact_at(&mut buf[..take], cursor)?;
+        out.write_all(&buf[..take])?;
+        cursor += take as u64;
+    }
+    out.sync_all()?;
+    sync_dir(&dir)?;
+    Ok(path)
+}
+
+pub fn free_space(dir: &Path) -> Result<u64, StorageError> {
+    let stat = rustix::fs::statvfs(dir).map_err(|e| StorageError::Io(e.into()))?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+fn ensure_free_space(root: &Path, incoming: u64, reserve: u64) -> Result<(), StorageError> {
+    let available = free_space(root)?;
+    let needed = incoming.saturating_add(reserve);
+    if available < needed {
+        return Err(StorageError::InsufficientStorage { available, needed });
+    }
+    Ok(())
+}
+
+fn decode_zstd_bounded(compressed: &[u8], expected_raw_len: usize) -> Result<Vec<u8>, StorageError> {
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| StorageError::CorruptFrame(format!("zstd init failed: {e}")))?;
+    let cap = (expected_raw_len as u64).saturating_add(1);
+    let mut out = Vec::with_capacity(expected_raw_len.min(4 * 1024 * 1024));
+    decoder
+        .by_ref()
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|e| StorageError::CorruptFrame(format!("zstd stream decode failed: {e}")))?;
+    if out.len() != expected_raw_len {
+        return Err(StorageError::CorruptFrame(format!(
+            "zstd decoded size {} != declared {}",
+            out.len(),
+            expected_raw_len
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_payload(raw: &[u8], level: i32) -> Result<(Vec<u8>, bool), StorageError> {
+    if raw.len() < 64 {
+        return Ok((raw.to_vec(), false));
+    }
+    let compressed = zstd::bulk::compress(raw, level)?;
+    if compressed.len() + 8 < raw.len() {
+        Ok((compressed, true))
+    } else {
+        Ok((raw.to_vec(), false))
+    }
+}

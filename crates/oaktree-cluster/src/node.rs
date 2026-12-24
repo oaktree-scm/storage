@@ -1,0 +1,795 @@
+use crate::blobs::answer_blobs;
+use crate::command::{Answer, Command, NodeId, Proposal, TxId};
+use crate::link::{Answerer, ImageReader, Lane, Links, serve};
+use crate::log::Logs;
+use crate::placement::{Layout, NodeRecord};
+use crate::replica::{Replica, unavailable};
+use crate::state::{Image, ImageBuilder};
+use crate::store::now_ns;
+use crate::views::Lent;
+use crate::wire::{Ask, Founded, HeldShard, ImageFrame, Member, Reply, Status};
+use oaktree_crypto::LinkKey;
+use oaktree_storage::placement::{SHARED, Shard, Shards};
+use oaktree_storage::{SegmentCas, StorageError, write_file_atomic};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use openraft::storage::Snapshot;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinHandle};
+
+const PATIENCE: Duration = Duration::from_secs(15);
+const TIME_TO_ANSWER: Duration = Duration::from_secs(10);
+const SLOW_ANSWER: Duration = Duration::from_millis(500);
+const NAMED_BUT_SLOW: Duration = Duration::from_secs(1);
+const TIME_TO_HAND_OVER: Duration = Duration::from_secs(3);
+const LONGEST_FOLLOW: Duration = Duration::from_secs(20);
+const TIME_TO_JOIN: Duration = Duration::from_secs(60);
+const IDENTITY: &str = "node.json";
+
+#[derive(Debug, Clone)]
+pub struct ClusterConfig {
+    pub dir: PathBuf,
+    pub listen: SocketAddr,
+    pub address: String,
+    pub join: Vec<String>,
+    pub shards: u32,
+    pub copies: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Identity {
+    node: NodeId,
+    #[serde(flatten)]
+    founded: Founded,
+}
+
+pub struct Cluster {
+    config: ClusterConfig,
+    own: Member,
+    shards: Shards,
+    founded: Founded,
+    links: Arc<Links>,
+    logs: Logs,
+    replicas: RwLock<BTreeMap<Shard, Arc<Replica>>>,
+    hints: Mutex<HashMap<Shard, Member>>,
+    pub(crate) lent: Lent,
+    pub(crate) forgotten: Mutex<BTreeMap<Shard, Vec<TxId>>>,
+    revisions: watch::Sender<u64>,
+    blobs: RwLock<Option<Arc<SegmentCas>>>,
+    stop: watch::Sender<bool>,
+    is_leaving: AtomicBool,
+    runtime: Handle,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn shard_file(dir: &std::path::Path, shard: Shard) -> PathBuf {
+    dir.join("shards").join(format!("{shard}.redb"))
+}
+
+fn random_node() -> Result<NodeId, StorageError> {
+    let mut raw = [0u8; 8];
+    oaktree_crypto::fill_random(&mut raw).map_err(unavailable)?;
+    Ok(NodeId::from_le_bytes(raw) >> 1)
+}
+
+fn save_identity(config: &ClusterConfig, identity: &Identity) -> Result<(), StorageError> {
+    write_file_atomic(&config.dir.join(IDENTITY), &serde_json::to_vec_pretty(identity)?)
+}
+
+fn read_identity(config: &ClusterConfig) -> Result<Option<Identity>, StorageError> {
+    match std::fs::read(config.dir.join(IDENTITY)) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn join(
+    config: &ClusterConfig,
+    links: &Links,
+    own: &Member,
+) -> Result<Founded, StorageError> {
+    let deadline = Instant::now() + TIME_TO_JOIN;
+    let mut last = "no address to join was given".to_string();
+    while Instant::now() < deadline {
+        for address in &config.join {
+            let ask = Ask::Join(own.clone());
+            match links.ask(address, Lane::Quick, &ask, PATIENCE * 2).await {
+                Ok(Reply::Joined(founded)) => return Ok(founded),
+                Ok(other) => last = format!("{address}: {other:?}"),
+                Err(error) => last = error.to_string(),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err(unavailable(format!("could not join the cluster: {last}")))
+}
+
+impl Cluster {
+    pub async fn start(config: ClusterConfig, key: LinkKey) -> Result<Arc<Self>, StorageError> {
+        std::fs::create_dir_all(config.dir.join("shards"))?;
+        for entry in std::fs::read_dir(config.dir.join("shards"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|kind| kind == "incoming") {
+                std::fs::remove_file(path)?;
+            }
+        }
+        let known = read_identity(&config)?;
+        let node = match &known {
+            Some(identity) => identity.node,
+            None => random_node()?,
+        };
+        let own = Member {
+            id: node,
+            address: config.address.clone(),
+        };
+        let from = Some(config.listen.ip()).filter(|ip| !ip.is_unspecified());
+        let links = Arc::new(Links::new(node, from, key.clone()).map_err(unavailable)?);
+        let is_first = known.is_none() && config.join.is_empty();
+        let founded = match &known {
+            Some(identity) => identity.founded.clone(),
+            None if is_first => Founded {
+                shards: config.shards,
+                copies: config.copies.max(1),
+            },
+            None => join(&config, &links, &own).await?,
+        };
+        let shards = Shards::new(founded.shards)?;
+        let listener = TcpListener::bind(config.listen).await?;
+        let cluster = Arc::new(Self {
+            logs: Logs::open(&config.dir.join("log.redb"))?,
+            own,
+            shards,
+            founded: founded.clone(),
+            links,
+            replicas: RwLock::default(),
+            hints: Mutex::default(),
+            lent: Lent::default(),
+            forgotten: Mutex::default(),
+            revisions: watch::channel(0).0,
+            blobs: RwLock::default(),
+            stop: watch::channel(false).0,
+            is_leaving: AtomicBool::new(false),
+            runtime: Handle::current(),
+            tasks: Mutex::default(),
+            config,
+        });
+        for shard in shards.all() {
+            if is_first || shard == SHARED || shard_file(&cluster.config.dir, shard).exists() {
+                let replica = cluster.hold(shard).await?;
+                if is_first {
+                    replica.begin_alone(&cluster.own.address).await?;
+                }
+            }
+        }
+        let answerer = Arc::clone(&cluster);
+        let stopping = cluster.stop.subscribe();
+        cluster.spawn(async move {
+            if let Err(error) = serve(listener, node, key, answerer, stopping).await {
+                tracing::error!(%error, "stopped listening for other nodes");
+            }
+        });
+        if is_first {
+            cluster.announce_first().await?;
+        }
+        save_identity(&cluster.config, &Identity { node, founded })?;
+        let deadline = Instant::now() + TIME_TO_JOIN;
+        let shared = cluster.replica(SHARED).ok_or_else(|| unavailable("no shared shard"))?;
+        while let Err(error) = shared.catch_up().await {
+            if Instant::now() > deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cluster.keep_tending();
+        let has_moved = |node: &NodeRecord| node.member.address != cluster.own.address;
+        if cluster.layout()?.nodes.get(&node).is_some_and(has_moved) {
+            cluster.admit(cluster.own.clone()).await?;
+        }
+        Ok(cluster)
+    }
+
+    pub fn own(&self) -> &Member {
+        &self.own
+    }
+
+    pub fn copies(&self) -> usize {
+        self.founded.copies
+    }
+
+    pub fn founded(&self) -> &Founded {
+        &self.founded
+    }
+
+    pub fn is_founded(dir: &std::path::Path) -> bool {
+        dir.join(IDENTITY).exists()
+    }
+
+    pub fn status(&self) -> Result<Status, StorageError> {
+        let layout = self.layout()?;
+        Ok(Status {
+            own: self.own.id,
+            founded: self.founded.clone(),
+            epoch: layout.epoch(),
+            nodes: layout.nodes.into_values().collect(),
+            shards: self
+                .replicas()
+                .iter()
+                .map(|replica| HeldShard {
+                    shard: replica.shard,
+                    leader: replica.leader().map(|member| member.id),
+                    applied: replica.state.applied_index(),
+                })
+                .collect(),
+            objects: self.blobs().map(|cas| cas.object_count()),
+        })
+    }
+
+    pub fn shards(&self) -> Shards {
+        self.shards
+    }
+
+    pub fn links(&self) -> &Arc<Links> {
+        &self.links
+    }
+
+    pub fn revisions(&self) -> watch::Receiver<u64> {
+        self.revisions.subscribe()
+    }
+
+    pub fn replica(&self, shard: Shard) -> Option<Arc<Replica>> {
+        self.replicas.read().unwrap_or_else(|e| e.into_inner()).get(&shard).cloned()
+    }
+
+    pub fn replicas(&self) -> Vec<Arc<Replica>> {
+        self.replicas.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
+    pub fn leads_shared(&self) -> bool {
+        self.replica(SHARED).is_some_and(|replica| replica.leads())
+    }
+
+    pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+        let mut stopping = self.stop.subscribe();
+        let task = self.runtime.spawn(async move {
+            tokio::select! {
+                () = work => {}
+                stop = stopping.wait_for(|stop| *stop) => drop(stop),
+            }
+        });
+        let handle = task.abort_handle();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+        handle
+    }
+
+    pub(crate) async fn caught_up(&self, held: &Arc<Replica>) -> Result<(), StorageError> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match held.catch_up().await {
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    pub fn wait<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        let (told, heard) = std::sync::mpsc::sync_channel(1);
+        let mut stopping = self.stop.subscribe();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                done = work => drop(told.send(done)),
+                stop = stopping.wait_for(|stop| *stop) => drop(stop),
+            }
+        });
+        heard.recv().map_err(|_| unavailable("the cluster is stopping"))
+    }
+
+    pub(crate) async fn hold(self: &Arc<Self>, shard: Shard) -> Result<Arc<Replica>, StorageError> {
+        if let Some(held) = self.replica(shard) {
+            return Ok(held);
+        }
+        let path = shard_file(&self.config.dir, shard);
+        let links = Arc::clone(&self.links);
+        let replica = Replica::open(shard, self.own.id, path, &self.logs, links).await?;
+        self.replicas
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(shard, Arc::clone(&replica));
+        let mut revisions = replica.state.revisions();
+        let all = self.revisions.clone();
+        self.spawn(async move {
+            while revisions.changed().await.is_ok() {
+                all.send_modify(|count| *count += 1);
+            }
+        });
+        Ok(replica)
+    }
+
+    pub(crate) async fn let_go(&self, shard: Shard) -> Result<(), StorageError> {
+        let held = self.replicas.write().unwrap_or_else(|e| e.into_inner()).remove(&shard);
+        let Some(replica) = held else {
+            return Ok(());
+        };
+        replica.raft.shutdown().await.map_err(unavailable)?;
+        std::fs::remove_file(shard_file(&self.config.dir, shard))?;
+        self.logs.remove(shard).await?;
+        tracing::info!(shard, "moved away");
+        Ok(())
+    }
+
+    pub(crate) fn heard_of_change(&self) {
+        self.revisions.send_modify(|count| *count += 1);
+    }
+
+    pub fn layout(&self) -> Result<Layout, StorageError> {
+        match self.replica(SHARED) {
+            Some(shared) => Layout::read(&shared.state.view()?),
+            None => Ok(Layout::default()),
+        }
+    }
+
+    fn hint(&self, shard: Shard) -> Option<Member> {
+        self.hints.lock().unwrap_or_else(|e| e.into_inner()).get(&shard).cloned()
+    }
+
+    fn set_hint(&self, shard: Shard, hint: Option<Member>) {
+        let mut hints = self.hints.lock().unwrap_or_else(|e| e.into_inner());
+        match hint {
+            Some(member) => drop(hints.insert(shard, member)),
+            None => drop(hints.remove(&shard)),
+        }
+    }
+
+    fn candidates(&self, shard: Shard) -> Vec<Member> {
+        let mut all = Vec::new();
+        all.extend(self.hint(shard));
+        if let Some(replica) = self.replica(shard) {
+            all.extend(replica.leader());
+            all.push(self.own.clone());
+            all.extend(replica.shape().voters);
+        }
+        if let Ok(layout) = self.layout() {
+            all.extend(layout.members(shard));
+        }
+        let mut seen = Vec::new();
+        all.retain(|member| {
+            let is_new = !seen.contains(&member.address);
+            seen.push(member.address.clone());
+            is_new
+        });
+        all
+    }
+
+    async fn send(
+        self: &Arc<Self>,
+        address: &str,
+        lane: Lane,
+        ask: &Ask,
+        limit: Duration,
+    ) -> Result<Reply, StorageError> {
+        if address == self.own.address {
+            let answer = Arc::clone(self).answer(ask.clone());
+            return Ok(Box::pin(answer).await);
+        }
+        self.links.ask(address, lane, ask, limit).await.map_err(unavailable)
+    }
+
+    pub(crate) async fn ask_shard(
+        self: &Arc<Self>,
+        shard: Shard,
+        ask: Ask,
+    ) -> Result<(String, Reply), StorageError> {
+        self.ask_shard_for(shard, ask, TIME_TO_ANSWER, PATIENCE).await
+    }
+
+    async fn ask_shard_for(
+        self: &Arc<Self>,
+        shard: Shard,
+        ask: Ask,
+        limit: Duration,
+        patience: Duration,
+    ) -> Result<(String, Reply), StorageError> {
+        let deadline = Instant::now() + patience;
+        let mut pause = Duration::from_millis(5);
+        let mut last = format!("nobody holds shard {shard}");
+        let ask = &ask;
+        let send = |member: Member| async move {
+            let outcome = self.send(&member.address, Lane::Quick, ask, limit).await;
+            (member, outcome)
+        };
+        loop {
+            let mut waiting: VecDeque<Member> = self.candidates(shard).into();
+            let mut asked = Vec::new();
+            let mut open = FuturesUnordered::new();
+            let mut slow = SLOW_ANSWER;
+            loop {
+                if open.is_empty() {
+                    let Some(next) = waiting.pop_front() else {
+                        break;
+                    };
+                    asked.push(next.address.clone());
+                    open.push(send(next));
+                }
+                let has_others = !waiting.is_empty() || open.len() < asked.len();
+                let (member, outcome) = tokio::select! {
+                    Some(answered) = open.next() => answered,
+                    () = tokio::time::sleep(slow), if limit <= TIME_TO_ANSWER && has_others => {
+                        let Some(next) = waiting.pop_front() else {
+                            break;
+                        };
+                        asked.push(next.address.clone());
+                        open.push(send(next));
+                        continue;
+                    }
+                };
+                let hint = match outcome {
+                    Ok(Reply::Elsewhere(hint)) => {
+                        last = format!("shard {shard} has no leader right now");
+                        hint
+                    }
+                    Ok(Reply::Failed(reason)) => {
+                        last = reason;
+                        None
+                    }
+                    Ok(reply) => {
+                        self.set_hint(shard, Some(member.clone()));
+                        return Ok((member.address, reply));
+                    }
+                    Err(error) => {
+                        last = error.to_string();
+                        None
+                    }
+                };
+                self.set_hint(shard, hint.clone());
+                if let Some(next) = hint {
+                    if asked.contains(&next.address) {
+                        slow = NAMED_BUT_SLOW;
+                    } else {
+                        waiting.retain(|other| other.address != next.address);
+                        waiting.push_front(next);
+                    }
+                }
+            }
+            if Instant::now() + pause > deadline {
+                return Err(unavailable(last));
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(250));
+        }
+    }
+
+    pub(crate) fn ask_now(self: &Arc<Self>, address: &str, ask: Ask) -> Result<Reply, StorageError> {
+        let (own, address) = (Arc::clone(self), address.to_string());
+        self.wait(async move { own.send(&address, Lane::Quick, &ask, TIME_TO_ANSWER).await })?
+    }
+
+    pub(crate) fn tell(self: &Arc<Self>, address: String, ask: Ask) {
+        let own = Arc::clone(self);
+        self.spawn(async move {
+            drop(own.send(&address, Lane::Quick, &ask, TIME_TO_ANSWER).await);
+        });
+    }
+
+    pub async fn submit(
+        self: &Arc<Self>,
+        shard: Shard,
+        command: Command,
+    ) -> Result<Answer, StorageError> {
+        let ask = Ask::Submit(shard, Proposal::from(command));
+        match self.ask_shard(shard, ask).await?.1 {
+            Reply::Answer(answer) => Ok(answer),
+            other => Err(unavailable(format!("unexpected answer: {other:?}"))),
+        }
+    }
+
+    pub(crate) async fn follow(self: &Arc<Self>, shard: Shard) {
+        let mut seen = 0;
+        loop {
+            let limit = LONGEST_FOLLOW + TIME_TO_ANSWER;
+            match self.ask_shard_for(shard, Ask::Follow(shard, seen), limit, PATIENCE).await {
+                Ok((_, Reply::Revision(now))) => {
+                    if now != seen {
+                        seen = now;
+                        self.heard_of_change();
+                    }
+                }
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+
+    pub(crate) fn wait_here<T>(
+        &self,
+        work: impl Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, StorageError> {
+        let mut stopping = self.stop.subscribe();
+        self.runtime.block_on(async move {
+            tokio::select! {
+                done = work => done,
+                _ = stopping.wait_for(|stop| *stop) => Err(unavailable("this node is stopping")),
+            }
+        })
+    }
+
+    pub(crate) fn offer_blobs(&self, cas: Arc<SegmentCas>) {
+        *self.blobs.write().unwrap_or_else(|e| e.into_inner()) = Some(cas);
+    }
+
+    pub fn blobs(&self) -> Option<Arc<SegmentCas>> {
+        self.blobs.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub async fn leave(self: &Arc<Self>, node: NodeId, lost: bool) -> Result<(), StorageError> {
+        match self.ask_shard(SHARED, Ask::Leave(node, lost)).await?.1 {
+            Reply::Done => Ok(()),
+            Reply::Conflict(reason) => Err(StorageError::Conflict(reason)),
+            other => Err(unavailable(format!("unexpected answer: {other:?}"))),
+        }
+    }
+
+    async fn hand_over(&self) {
+        self.is_leaving.store(true, Ordering::Release);
+        let deadline = Instant::now() + TIME_TO_HAND_OVER;
+        while Instant::now() < deadline {
+            let leading: Vec<_> = self
+                .replicas()
+                .into_iter()
+                .filter(|replica| replica.leads() && replica.shape().voters.len() > 1)
+                .collect();
+            if leading.is_empty() {
+                return;
+            }
+            for replica in leading {
+                if let Err(error) = replica.hand_over().await {
+                    tracing::debug!(shard = replica.shard, %error, "could not hand over yet");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn stop(&self) {
+        self.hand_over().await;
+        self.stop.send_replace(true);
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for task in tasks {
+            drop(task.await);
+        }
+        for replica in self.replicas() {
+            if let Err(error) = replica.raft.shutdown().await {
+                tracing::warn!(shard = replica.shard, %error, "a shard did not stop cleanly");
+            }
+            let state = Arc::clone(&replica.state);
+            drop(tokio::task::spawn_blocking(move || state.flush()).await);
+        }
+        self.replicas.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.blobs.write().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    async fn handle(self: Arc<Self>, ask: Ask) -> Result<Reply, StorageError> {
+        let missing = || Ok(Reply::Elsewhere(None));
+        let blocking = |work: Box<dyn FnOnce() -> Result<Reply, StorageError> + Send>| async move {
+            tokio::task::spawn_blocking(work).await.map_err(unavailable)?
+        };
+        match ask {
+            Ask::Append(shard, request) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => {
+                    let appended = held.raft.append_entries(request).await.map_err(unavailable)?;
+                    Ok(Reply::Append(appended.into()))
+                }
+            },
+            Ask::Vote(shard, request) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => Ok(Reply::Vote(held.raft.vote(request).await.map_err(unavailable)?)),
+            },
+            Ask::PreVote(shard, request) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => {
+                    Ok(Reply::Vote(held.raft.pre_vote(request).await.map_err(unavailable)?))
+                }
+            },
+            Ask::TakeOver(..) if self.is_leaving.load(Ordering::Acquire) => {
+                Err(unavailable("this node is stopping"))
+            }
+            Ask::TakeOver(shard, request) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => {
+                    let taken = held.raft.handle_transfer_leader(request).await;
+                    Ok(Reply::TakeOver(taken.map_err(unavailable)?))
+                }
+            },
+            Ask::MayLead(shard) => match self.replica(shard) {
+                Some(_) if !self.is_leaving.load(Ordering::Acquire) => Ok(Reply::Done),
+                Some(_) => Err(unavailable("this node is stopping")),
+                None => missing(),
+            },
+            Ask::Barrier(shard) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => Ok(held
+                    .barrier_index()
+                    .await
+                    .map_or_else(Reply::Elsewhere, Reply::Barrier)),
+            },
+            Ask::Applied(shard) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => {
+                    blocking(Box::new(move || Ok(Reply::Barrier(held.state.applied_index())))).await
+                }
+            },
+            Ask::Submit(shard, proposal) => match self.replica(shard) {
+                None => missing(),
+                Some(held) => Ok(held
+                    .submit(proposal)
+                    .await
+                    .map_or_else(Reply::Elsewhere, Reply::Answer)),
+            },
+            Ask::Check(shard, guards) => {
+                let Some(held) = self.replica(shard) else {
+                    return missing();
+                };
+                held.catch_up().await?;
+                blocking(Box::new(move || {
+                    held.state.view()?.check(&guards)?;
+                    Ok(Reply::Done)
+                }))
+                .await
+            }
+            Ask::Open(shard) => {
+                let Some(held) = self.replica(shard) else {
+                    return missing();
+                };
+                held.catch_up().await?;
+                let own = Arc::clone(&self);
+                blocking(Box::new(move || {
+                    let view = held.state.view()?;
+                    let revision = view.revision()?;
+                    Ok(Reply::Opened(own.lent.lend(view)?, revision))
+                }))
+                .await
+            }
+            Ask::Read(id, key) => {
+                let view = self.lent.get(id)?;
+                blocking(Box::new(move || Ok(Reply::Record(view.read(&key)?)))).await
+            }
+            Ask::Scan(id, prefix, after, limit) => {
+                let view = self.lent.get(id)?;
+                blocking(Box::new(move || {
+                    Ok(Reply::Page(view.scan(&prefix, after.as_deref(), limit)?))
+                }))
+                .await
+            }
+            Ask::Close(id) => {
+                self.lent.close(id);
+                Ok(Reply::Done)
+            }
+            Ask::Follow(shard, seen) => {
+                let Some(held) = self.replica(shard) else {
+                    return missing();
+                };
+                let mut revisions = held.state.revisions();
+                let moved = revisions.wait_for(|now| *now != seen);
+                drop(tokio::time::timeout(LONGEST_FOLLOW, moved).await);
+                let now = *held.state.revisions().borrow();
+                Ok(Reply::Revision(now))
+            }
+            Ask::Join(member) => self.admit(member).await,
+            Ask::Leave(node, lost) => self.dismiss(node, lost).await,
+            Ask::Status => blocking(Box::new(move || Ok(Reply::Status(self.status()?)))).await,
+            Ask::Have(_) | Ask::Keep(_) | Ask::Fetch(_) => {
+                let cas = self.blobs().ok_or_else(|| unavailable("the objects are not open yet"))?;
+                blocking(Box::new(move || answer_blobs(&cas, ask))).await
+            }
+            Ask::Shape(shard) => match self.replica(shard) {
+                Some(held) if held.leads() => Ok(Reply::Shape(held.shape())),
+                Some(held) => Ok(Reply::Elsewhere(held.leader())),
+                None => missing(),
+            },
+            Ask::Reshape(shard, shape) => match self.replica(shard) {
+                Some(held) if held.leads() => {
+                    held.reshape(&shape).await?;
+                    Ok(Reply::Done)
+                }
+                Some(held) => Ok(Reply::Elsewhere(held.leader())),
+                None => missing(),
+            },
+        }
+    }
+
+    async fn take_image(&self, mut image: ImageReader) -> Result<Reply, StorageError> {
+        let first = image.next().await.map_err(unavailable)?;
+        let ImageFrame::Start(shard, vote, meta) = first else {
+            return Err(unavailable("the image has no start"));
+        };
+        let Some(replica) = self.replica(shard) else {
+            return Ok(Reply::Elsewhere(None));
+        };
+        let path = replica.state.incoming()?;
+        let (parts, mut inbox) = mpsc::channel(4);
+        let building = path.clone();
+        let builder = tokio::task::spawn_blocking(move || -> Result<PathBuf, StorageError> {
+            let mut builder = ImageBuilder::new(building)?;
+            while let Some(part) = inbox.blocking_recv() {
+                match part {
+                    ImageFrame::Part(part) => builder.add(part)?,
+                    ImageFrame::End => return builder.finish(),
+                    ImageFrame::Start(..) => break,
+                }
+            }
+            Err(unavailable("the image ended early"))
+        });
+        let mut whole = false;
+        while !whole {
+            let frame = image.next().await.map_err(unavailable)?;
+            whole = matches!(frame, ImageFrame::End);
+            if parts.send(frame).await.is_err() {
+                break;
+            }
+        }
+        drop(parts);
+        let built = match builder.await.map_err(unavailable)? {
+            Ok(built) => built,
+            Err(error) => {
+                drop(std::fs::remove_file(path));
+                return Err(error);
+            }
+        };
+        let snapshot = Snapshot {
+            meta,
+            snapshot: Image::Stored(built),
+        };
+        let response =
+            replica.raft.install_full_snapshot(vote, snapshot).await.map_err(unavailable)?;
+        Ok(Reply::Installed(response))
+    }
+
+    pub(crate) fn forget_later(&self, decider: Shard, id: TxId) {
+        self.forgotten
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(decider)
+            .or_default()
+            .push(id);
+    }
+
+    pub(crate) async fn settle(self: &Arc<Self>, id: TxId, decider: Shard) -> Result<bool, StorageError> {
+        match self.submit(decider, Command::Settle { id, at_ns: now_ns() }).await? {
+            Answer::Decided(outcome) => Ok(outcome.is_some()),
+            other => Err(unavailable(format!("unexpected outcome: {other}"))),
+        }
+    }
+}
+
+impl Answerer for Cluster {
+    async fn answer(self: Arc<Self>, ask: Ask) -> Reply {
+        let mut stopping = self.stop.subscribe();
+        tokio::select! {
+            reply = self.handle(ask) => reply.into(),
+            _ = stopping.wait_for(|stop| *stop) => Reply::Failed("this node is stopping".to_string()),
+        }
+    }
+
+    async fn receive(self: Arc<Self>, image: ImageReader) -> Reply {
+        let mut stopping = self.stop.subscribe();
+        tokio::select! {
+            reply = self.take_image(image) => reply.into(),
+            _ = stopping.wait_for(|stop| *stop) => Reply::Failed("this node is stopping".to_string()),
+        }
+    }
+}

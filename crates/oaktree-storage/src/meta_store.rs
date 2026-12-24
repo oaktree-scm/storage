@@ -1,0 +1,493 @@
+use crate::StorageError;
+use crate::segment_cas::wait_for_store;
+use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records_v2");
+const REVISION_KEY: &str = "\u{1}revision";
+const COUNTER_SPACE: &str = "\u{1}counter\0";
+const VERSION_BYTES: usize = 8;
+const MAX_GROUPED_COMMITS: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Versioned {
+    pub version: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Guard {
+    Record {
+        key: String,
+        version: Option<u64>,
+    },
+    Range {
+        prefix: String,
+        after: Option<String>,
+        limit: usize,
+        fingerprint: ObjectId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Append {
+    pub stream: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub guards: Vec<Guard>,
+    pub writes: BTreeMap<String, Option<Vec<u8>>>,
+    pub appends: Vec<Append>,
+}
+
+impl Commit {
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.appends.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Committed {
+    pub revision: u64,
+    pub sequences: Vec<u64>,
+}
+
+pub type RecordPage = Vec<(String, Versioned)>;
+
+pub trait Snapshot: Send {
+    fn revision_for(&self, key: &str) -> Result<u64, StorageError>;
+    fn holds_all_of(&self, prefix: &str) -> bool;
+    fn read(&self, key: &str) -> Result<Option<Versioned>, StorageError>;
+    fn scan(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<RecordPage, StorageError>;
+
+    fn parts(&self) -> u32 {
+        1
+    }
+
+    fn scan_part(
+        &self,
+        _part: u32,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<RecordPage, StorageError> {
+        self.scan("", after, limit)
+    }
+}
+
+pub trait MetaStore: Send + Sync {
+    fn snapshot(&self) -> Result<Box<dyn Snapshot>, StorageError>;
+    fn commit(&self, commit: Commit) -> Result<Committed, StorageError>;
+
+    fn consistent_snapshot(&self) -> Result<Box<dyn Snapshot>, StorageError> {
+        self.snapshot()
+    }
+
+    fn is_still_true(&self, _guards: Vec<Guard>) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+    fn revisions(&self) -> watch::Receiver<u64>;
+}
+
+pub fn database_error(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Database(error.to_string())
+}
+
+pub fn range_fingerprint(page: &[(String, Versioned)]) -> ObjectId {
+    let mut seen = Vec::with_capacity(page.len() * 48);
+    for (key, record) in page {
+        seen.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        seen.extend_from_slice(key.as_bytes());
+        seen.extend_from_slice(&record.version.to_le_bytes());
+    }
+    hash_domain(HashDomain::Token, &seen)
+}
+
+pub fn stream_key(stream: &str, sequence: u64) -> String {
+    format!("{stream}\0{sequence:020}")
+}
+
+fn decode(raw: &[u8]) -> Result<Versioned, StorageError> {
+    let (version, bytes) = raw
+        .split_first_chunk::<VERSION_BYTES>()
+        .ok_or_else(|| database_error("record is shorter than its version"))?;
+    Ok(Versioned {
+        version: u64::from_le_bytes(*version),
+        bytes: bytes.to_vec(),
+    })
+}
+
+fn encode(version: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(VERSION_BYTES + bytes.len());
+    raw.extend_from_slice(&version.to_le_bytes());
+    raw.extend_from_slice(bytes);
+    raw
+}
+
+pub fn read_record(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<Option<Versioned>, StorageError> {
+    table
+        .get(key)
+        .map_err(database_error)?
+        .map(|raw| decode(raw.value()))
+        .transpose()
+}
+
+fn read_counter(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<u64, StorageError> {
+    Ok(read_record(table, key)?.map_or(0, |record| record.version))
+}
+
+pub fn read_revision(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<u64, StorageError> {
+    read_counter(table, REVISION_KEY)
+}
+
+pub fn counter_key(stream: &str) -> String {
+    format!("{COUNTER_SPACE}{stream}")
+}
+
+pub fn scan_records(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<RecordPage, StorageError> {
+    let start = after.filter(|a| *a >= prefix).unwrap_or(prefix);
+    let mut page = Vec::new();
+    for item in table.range(start..).map_err(database_error)? {
+        if page.len() >= limit {
+            break;
+        }
+        let (key, raw) = item.map_err(database_error)?;
+        let key = key.value();
+        if !key.starts_with(prefix) {
+            break;
+        }
+        if after == Some(key) {
+            continue;
+        }
+        page.push((key.to_string(), decode(raw.value())?));
+    }
+    Ok(page)
+}
+
+fn guard_holds(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    guard: &Guard,
+) -> Result<bool, StorageError> {
+    match guard {
+        Guard::Record { key, version } => {
+            Ok(read_record(table, key)?.map(|record| record.version) == *version)
+        }
+        Guard::Range {
+            prefix,
+            after,
+            limit,
+            fingerprint,
+        } => {
+            let page = scan_records(table, prefix, after.as_deref(), *limit)?;
+            Ok(range_fingerprint(&page) == *fingerprint)
+        }
+    }
+}
+
+fn guard_subject(guard: &Guard) -> String {
+    let (Guard::Record { key, .. } | Guard::Range { prefix: key, .. }) = guard;
+    key.replace('\0', "/")
+}
+
+pub fn apply_commit(
+    table: &mut redb::Table<'_, &'static str, &'static [u8]>,
+    commit: &Commit,
+) -> Result<Committed, StorageError> {
+    check_guards(table, &commit.guards)?;
+    apply_writes(table, commit)
+}
+
+pub fn check_guards(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    guards: &[Guard],
+) -> Result<(), StorageError> {
+    for guard in guards {
+        if !guard_holds(table, guard)? {
+            return Err(StorageError::Conflict(guard_subject(guard)));
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_writes(
+    table: &mut redb::Table<'_, &'static str, &'static [u8]>,
+    commit: &Commit,
+) -> Result<Committed, StorageError> {
+    let revision = read_revision(table)? + 1;
+    for (key, value) in &commit.writes {
+        match value {
+            Some(bytes) => {
+                table
+                    .insert(key.as_str(), encode(revision, bytes).as_slice())
+                    .map_err(database_error)?;
+            }
+            None => {
+                table.remove(key.as_str()).map_err(database_error)?;
+            }
+        }
+    }
+    let mut sequences = Vec::with_capacity(commit.appends.len());
+    for append in &commit.appends {
+        let counter = counter_key(&append.stream);
+        let sequence = read_counter(table, &counter)? + 1;
+        table
+            .insert(counter.as_str(), encode(sequence, &[]).as_slice())
+            .map_err(database_error)?;
+        table
+            .insert(
+                stream_key(&append.stream, sequence).as_str(),
+                encode(revision, &append.bytes).as_slice(),
+            )
+            .map_err(database_error)?;
+        sequences.push(sequence);
+    }
+    table
+        .insert(REVISION_KEY, encode(revision, &[]).as_slice())
+        .map_err(database_error)?;
+    Ok(Committed {
+        revision,
+        sequences,
+    })
+}
+
+pub fn load_records(
+    table: &mut redb::Table<'_, &'static str, &'static [u8]>,
+    records: &[(String, Versioned)],
+    revision: u64,
+) -> Result<(), StorageError> {
+    let latest = read_revision(table)?.max(revision);
+    for (key, record) in records.iter().filter(|(key, _)| key != REVISION_KEY) {
+        table
+            .insert(key.as_str(), encode(record.version, &record.bytes).as_slice())
+            .map_err(database_error)?;
+    }
+    table
+        .insert(REVISION_KEY, encode(latest, &[]).as_slice())
+        .map_err(database_error)?;
+    Ok(())
+}
+
+struct RedbSnapshot {
+    table: redb::ReadOnlyTable<&'static str, &'static [u8]>,
+}
+
+impl Snapshot for RedbSnapshot {
+    fn revision_for(&self, _: &str) -> Result<u64, StorageError> {
+        read_revision(&self.table)
+    }
+
+    fn holds_all_of(&self, _: &str) -> bool {
+        true
+    }
+
+    fn read(&self, key: &str) -> Result<Option<Versioned>, StorageError> {
+        read_record(&self.table, key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<RecordPage, StorageError> {
+        scan_records(&self.table, prefix, after, limit)
+    }
+}
+
+const CLOSING: Duration = Duration::from_secs(3);
+
+pub fn open_database(path: &Path) -> Result<Database, StorageError> {
+    let known = [RECORDS.name()];
+    let database = open_tables(path, &known)?;
+    let transaction = database.begin_read().map_err(database_error)?;
+    let is_new = transaction.list_tables().map_err(database_error)?.next().is_none();
+    drop(transaction);
+    if is_new {
+        let transaction = database.begin_write().map_err(database_error)?;
+        transaction.open_table(RECORDS).map_err(database_error)?;
+        transaction.commit().map_err(database_error)?;
+    }
+    Ok(database)
+}
+
+pub fn open_tables(path: &Path, known: &[&str]) -> Result<Database, StorageError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let database = wait_for_store(CLOSING, || {
+        Database::create(path).map_err(|error| match error {
+            redb::DatabaseError::DatabaseAlreadyOpen => {
+                StorageError::StoreBusy(path.display().to_string())
+            }
+            other => database_error(other),
+        })
+    })?;
+    let existing: Vec<String> = database
+        .begin_read()
+        .map_err(database_error)?
+        .list_tables()
+        .map_err(database_error)?
+        .map(|table| table.name().to_string())
+        .collect();
+    if let Some(unknown) = existing.iter().find(|name| !known.contains(&name.as_str())) {
+        return Err(StorageError::UnsupportedFormat(format!(
+            "{} was written by an incompatible version (found table '{unknown}')",
+            path.display()
+        )));
+    }
+    Ok(database)
+}
+
+pub fn snapshot_of(database: &Database) -> Result<Box<dyn Snapshot>, StorageError> {
+    let table = database
+        .begin_read()
+        .map_err(database_error)?
+        .open_table(RECORDS)
+        .map_err(database_error)?;
+    Ok(Box::new(RedbSnapshot { table }))
+}
+
+pub fn apply_group<'a>(
+    database: &Database,
+    commits: impl Iterator<Item = &'a Commit>,
+) -> Result<Vec<Result<Committed, StorageError>>, StorageError> {
+    let transaction = database.begin_write().map_err(database_error)?;
+    let mut results = Vec::new();
+    {
+        let mut table = transaction.open_table(RECORDS).map_err(database_error)?;
+        for commit in commits {
+            match apply_commit(&mut table, commit) {
+                Err(conflict @ StorageError::Conflict(_)) => results.push(Err(conflict)),
+                Err(broken) => return Err(broken),
+                applied => results.push(applied),
+            }
+        }
+    }
+    transaction.commit().map_err(database_error)?;
+    Ok(results)
+}
+
+struct Submission {
+    commit: Commit,
+    reply: mpsc::SyncSender<Result<Committed, StorageError>>,
+}
+
+pub struct RedbStore {
+    database: std::sync::Arc<Database>,
+    submissions: Option<mpsc::Sender<Submission>>,
+    writer: Option<JoinHandle<()>>,
+    revisions: watch::Receiver<u64>,
+}
+
+impl RedbStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let database = std::sync::Arc::new(open_database(path.as_ref())?);
+        let (announce, revisions) = watch::channel(snapshot_of(&database)?.revision_for("")?);
+        let (submissions, inbox) = mpsc::channel();
+        let writer_database = std::sync::Arc::clone(&database);
+        let writer = std::thread::Builder::new()
+            .name("oak-meta-writer".to_string())
+            .spawn(move || write_groups(&writer_database, &inbox, &announce))?;
+        Ok(Self {
+            database,
+            submissions: Some(submissions),
+            writer: Some(writer),
+            revisions,
+        })
+    }
+}
+
+impl RedbStore {
+    pub fn load(&self, records: &RecordPage) -> Result<(), StorageError> {
+        let transaction = self.database.begin_write().map_err(database_error)?;
+        let latest = records.iter().find(|(key, _)| key == REVISION_KEY);
+        {
+            let mut table = transaction.open_table(RECORDS).map_err(database_error)?;
+            load_records(&mut table, records, latest.map_or(0, |(_, record)| record.version))?;
+        }
+        transaction.commit().map_err(database_error)
+    }
+}
+
+fn write_groups(
+    database: &Database,
+    inbox: &mpsc::Receiver<Submission>,
+    announce: &watch::Sender<u64>,
+) {
+    while let Ok(first) = inbox.recv() {
+        let mut group = vec![first];
+        group.extend(inbox.try_iter().take(MAX_GROUPED_COMMITS - 1));
+        match apply_group(database, group.iter().map(|s| &s.commit)) {
+            Ok(results) => {
+                if let Some(latest) = results.iter().flatten().map(|c| c.revision).max() {
+                    announce.send_replace(latest);
+                }
+                for (submission, result) in group.iter().zip(results) {
+                    let _ = submission.reply.send(result);
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for submission in &group {
+                    let _ = submission.reply.send(Err(database_error(&message)));
+                }
+            }
+        }
+    }
+}
+
+impl MetaStore for RedbStore {
+    fn snapshot(&self) -> Result<Box<dyn Snapshot>, StorageError> {
+        snapshot_of(&self.database)
+    }
+
+    fn commit(&self, commit: Commit) -> Result<Committed, StorageError> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let stopped = || StorageError::StoreUnavailable("the metadata writer stopped".to_string());
+        self.submissions
+            .as_ref()
+            .ok_or_else(stopped)?
+            .send(Submission { commit, reply })
+            .map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?
+    }
+
+    fn revisions(&self) -> watch::Receiver<u64> {
+        self.revisions.clone()
+    }
+}
+
+impl Drop for RedbStore {
+    fn drop(&mut self) {
+        self.submissions.take();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
