@@ -213,6 +213,7 @@ struct WriteState {
     sealed_bytes: u64,
     appended: u64,
     unpublished: Vec<(ObjectId, IndexEntry)>,
+    publishing: Vec<(ObjectId, IndexEntry)>,
     failed: Option<String>,
 }
 
@@ -306,6 +307,7 @@ impl SegmentCas {
                 sealed_bytes,
                 appended: 0,
                 unpublished: Vec::new(),
+                publishing: Vec::new(),
                 failed: None,
             }),
             durable: Mutex::default(),
@@ -586,9 +588,7 @@ impl SegmentCas {
 
     pub fn put_blob_bytes(&self, data: &[u8]) -> Result<ObjectId, StorageError> {
         let (blob_id, objects) = self.encode_blob(data);
-        if !self.is_safe(&blob_id) {
-            self.put_batch(&objects)?;
-        }
+        self.put_batch(&objects)?;
         Ok(blob_id)
     }
 
@@ -811,7 +811,7 @@ impl SegmentCas {
         }
     }
 
-    fn append_frames(
+    pub(crate) fn append_frames(
         &self,
         batch: &[EncodedObject],
         is_wanted: impl Fn(&ObjectId) -> bool,
@@ -882,25 +882,30 @@ impl SegmentCas {
     }
 
     fn sync_appended(&self, mut turn: SyncTurn<'_>) -> Result<(), StorageError> {
-        let (covered, pack, ready) = {
-            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reason) = &writer.failed {
-                return Err(StorageError::StoreUnavailable(reason.clone()));
-            }
-            (
-                writer.appended,
-                Arc::clone(&writer.segment.pack),
-                std::mem::take(&mut writer.unpublished),
-            )
-        };
+        let (covered, pack) = self.start_publishing()?;
         let synced = self.sync_pack(&pack);
+        self.finish_publishing(synced)?;
+        turn.covered = covered;
+        Ok(())
+    }
+
+    pub(crate) fn start_publishing(&self) -> Result<(u64, Arc<File>), StorageError> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &writer.failed {
+            return Err(StorageError::StoreUnavailable(reason.clone()));
+        }
+        writer.publishing = std::mem::take(&mut writer.unpublished);
+        Ok((writer.appended, Arc::clone(&writer.segment.pack)))
+    }
+
+    pub(crate) fn finish_publishing(&self, synced: Result<(), String>) -> Result<(), StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(reason) = synced {
             writer.failed = Some(reason.clone());
             return Err(StorageError::StoreUnavailable(reason));
         }
+        let ready = std::mem::take(&mut writer.publishing);
         self.publish(&mut writer, &ready);
-        turn.covered = covered;
         Ok(())
     }
 
@@ -971,10 +976,12 @@ impl SegmentCas {
 
     pub(crate) fn sealed_segments(&self) -> Result<Vec<(u32, u64)>, StorageError> {
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let in_flight: HashSet<u32> =
+            writer.publishing.iter().chain(&writer.unpublished).map(|(_, e)| e.segment).collect();
         let packs = self.packs.read().unwrap_or_else(|e| e.into_inner());
         packs
             .iter()
-            .filter(|(number, _)| **number != writer.active)
+            .filter(|(number, _)| **number != writer.active && !in_flight.contains(number))
             .map(|(number, pack)| Ok((*number, pack.metadata()?.len())))
             .collect()
     }

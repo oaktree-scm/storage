@@ -29,13 +29,14 @@ impl SegmentCas {
         for id in dead {
             collected.removed += usize::from(self.drop_condemned(&id));
         }
+        let sealed = self.sealed_segments()?;
         let mut living: BTreeMap<u32, (u64, Vec<ObjectId>)> = BTreeMap::new();
         for (id, segment, size) in self.places() {
             let (bytes, ids) = living.entry(segment).or_default();
             *bytes += size;
             ids.push(id);
         }
-        for (segment, size) in self.sealed_segments()? {
+        for (segment, size) in sealed {
             let (bytes, ids) = living.remove(&segment).unwrap_or_default();
             let waste = size.saturating_sub(bytes);
             if size > 0 && waste >= size / WASTE_WORTH_MOVING && self.empty_segment(segment, &ids)? {
@@ -68,5 +69,49 @@ impl SegmentCas {
         }
         self.rewrite(waiting, segment)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SegmentCasConfig;
+    use crate::segment_cas::ObjectKind;
+
+    #[test]
+    fn a_segment_stays_while_what_it_holds_is_being_made_durable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let config = SegmentCasConfig {
+            max_segment_bytes: 4096,
+            ..SegmentCasConfig::default()
+        };
+        let cas = SegmentCas::open(dir.path(), config)?;
+        let noise = |seed: u8| -> Vec<u8> {
+            (0..100u32)
+                .flat_map(|n| *digest(&[seed, n as u8]).as_bytes())
+                .collect()
+        };
+        let append = |bytes: &[u8]| -> Result<ObjectId, StorageError> {
+            let frame = RawCasWireFrame::packed(ObjectKind::Chunk, bytes)?;
+            let id = frame.id;
+            let object = (id, frame.kind, frame.raw_len, frame.payload, frame.compressed);
+            cas.append_frames(&[object], |_| true)?;
+            Ok(id)
+        };
+        let first = append(&noise(1))?;
+        cas.start_publishing()?;
+        let second = append(&noise(2))?;
+        cas.collect(&HashSet::new(), Duration::ZERO)?;
+        cas.finish_publishing(Ok(()))?;
+        assert_eq!(cas.get(&first)?.data, noise(1));
+        cas.start_publishing()?;
+        cas.finish_publishing(Ok(()))?;
+        assert_eq!(cas.get(&second)?.data, noise(2));
+        Ok(())
+    }
+
+    fn digest(bytes: &[u8]) -> ObjectId {
+        oaktree_crypto::hash_domain(oaktree_crypto::HashDomain::Token, bytes)
     }
 }
