@@ -27,6 +27,10 @@ pub use collect::Collected;
 pub use scrub::HealthReport;
 pub use source::{Copies, ObjectSource, Past, Position, Upstream};
 
+fn or_nothing(id: &Option<oaktree_crypto::ObjectId>) -> String {
+    id.map_or_else(|| "nothing".to_string(), |id| id.to_string())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("io failure: {0}")]
@@ -56,9 +60,9 @@ pub enum StorageError {
     StoreUnavailable(String),
     #[error("unsupported store format: {0}")]
     UnsupportedFormat(String),
-    #[error("ref {0} is WORM-locked as immutable")]
+    #[error("'{0}' can't be changed any more")]
     WormImmutableRef(String),
-    #[error("atomic compare-and-swap conflict on {ref_name}: expected {expected:?}, actual {actual:?}")]
+    #[error("'{ref_name}' points to {}, not to {}", or_nothing(actual), or_nothing(expected))]
     CasMismatch {
         ref_name: String,
         expected: Option<oaktree_crypto::ObjectId>,
