@@ -68,7 +68,7 @@ pub enum StorageError {
         expected: Option<oaktree_crypto::ObjectId>,
         actual: Option<oaktree_crypto::ObjectId>,
     },
-    #[error("the server could not be reached for something that is not stored here: {0}")]
+    #[error("this needs something that is only on the server: {0}")]
     Unavailable(String),
     #[error("another change got there first: {0}")]
     Conflict(String),
