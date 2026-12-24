@@ -9,6 +9,12 @@ const SMALL: Sizes = Sizes {
     part: 4096,
     spare: 8192,
     moved_at_once: 1024,
+    room: 0,
+};
+
+const ROOMY: Sizes = Sizes {
+    room: 700,
+    ..SMALL
 };
 
 struct Dice(u64);
@@ -79,8 +85,9 @@ fn it_remembers_exactly_what_was_written() -> Any<()> {
     for seed in 0..12 {
         let dir = tempfile::tempdir()?;
         let (mut dice, mut model) = (Dice(seed), Model::default());
+        let sizes = if seed % 2 == 0 { SMALL } else { ROOMY };
         let mut next = [1u64; 4];
-        let mut journal = Journal::open(dir.path(), SMALL)?;
+        let mut journal = Journal::open(dir.path(), sizes)?;
         for _ in 0..700 {
             let mut group = Vec::new();
             for _ in 0..=dice.roll(3) {
@@ -114,7 +121,7 @@ fn it_remembers_exactly_what_was_written() -> Any<()> {
                     journal.write_later(shard, kind, bytes);
                 }
                 drop(journal);
-                journal = Journal::open(dir.path(), SMALL)?;
+                journal = Journal::open(dir.path(), sizes)?;
                 model.check(&journal)?;
             }
         }
@@ -155,6 +162,39 @@ fn an_unfinished_write_is_dropped_wherever_it_stopped() -> Any<()> {
             journal.write(vec![entry(3)])?;
             drop(journal);
             assert_eq!(Journal::open(dir.path(), SMALL)?.read(0, 0, 9)?.len(), 3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_write_into_reserved_room_is_dropped_wherever_it_stopped() -> Any<()> {
+    let entry = |at: u64| Record::Entry(0, at, format!("entry {at}").into_bytes());
+    let written = |sizes: Sizes| -> Any<(tempfile::TempDir, Vec<u8>, usize)> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal::open(dir.path(), sizes)?;
+        journal.write(vec![entry(1), entry(2)])?;
+        let part = parts(dir.path())?.pop().ok_or("no file")?;
+        let whole = std::fs::read(&part)?.len();
+        journal.write(vec![entry(3), entry(4)])?;
+        let raw = std::fs::read(&part)?;
+        Ok((dir, raw, whole))
+    };
+    let (_, close, whole) = written(SMALL)?;
+    let (dir, raw, _) = written(ROOMY)?;
+    assert!(raw.len() > close.len() && raw[close.len()..].iter().all(|byte| *byte == 0));
+    let part = parts(dir.path())?.pop().ok_or("no file")?;
+    for end in whole..=close.len() {
+        let mut torn = raw[..end].to_vec();
+        torn.resize(raw.len(), 0);
+        let expected = if torn == raw { 4 } else { 2 };
+        std::fs::write(&part, &torn)?;
+        let journal = Journal::open(dir.path(), ROOMY)?;
+        assert_eq!(journal.read(0, 0, 9)?.len(), expected, "cut at {end}");
+        journal.write(vec![entry(expected as u64 + 1)])?;
+        drop(journal);
+        for sizes in [ROOMY, SMALL] {
+            assert_eq!(Journal::open(dir.path(), sizes)?.read(0, 0, 9)?.len(), expected + 1);
         }
     }
     Ok(())

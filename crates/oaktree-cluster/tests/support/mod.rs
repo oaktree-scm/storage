@@ -1,4 +1,5 @@
-use oaktree_cluster::{Cluster, PeerBlobs, ClusterConfig, ClusterStore};
+use oaktree_cluster::command::NodeId;
+use oaktree_cluster::{Cluster, ClusterConfig, ClusterStore, Operator, PeerBlobs};
 use oaktree_crypto::{LinkKey, RootKey};
 use oaktree_storage::{MvccCatalog, SegmentCas, SegmentCasConfig};
 use oaktree_storage::placement::SHARED;
@@ -156,6 +157,11 @@ impl Net {
 
     pub fn catalog(&self, at: usize) -> Tested<Arc<MvccCatalog>> {
         Ok(Arc::new(MvccCatalog::with_store(Arc::new(ClusterStore(self.node(at)?)))))
+    }
+
+    pub async fn remove(&self, node: NodeId, lost: bool, through: usize) -> Tested {
+        let address = self.nodes[through].config.listen.to_string();
+        Ok(Operator::new(address, self.key.clone())?.remove(node, lost).await?)
     }
 
     pub fn cut_off(&self, alone: &[usize]) {

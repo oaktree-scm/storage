@@ -1,5 +1,6 @@
 use crate::replica::unavailable;
 use oaktree_storage::placement::Shard;
+use oaktree_storage::room::{Room, is_blank};
 use oaktree_storage::{StorageError, exclusive_lock, sync_dir, write_file_atomic};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -37,6 +38,7 @@ pub struct Sizes {
     pub part: u64,
     pub spare: u64,
     pub moved_at_once: u64,
+    pub room: u64,
 }
 
 impl Default for Sizes {
@@ -45,6 +47,7 @@ impl Default for Sizes {
             part: 32 << 20,
             spare: 128 << 20,
             moved_at_once: 1 << 20,
+            room: 4 << 20,
         }
     }
 }
@@ -78,6 +81,7 @@ struct Writer {
     sequence: u64,
     leaving: Vec<(Shard, u64)>,
     leaving_part: u32,
+    room: Room,
     failed: Option<String>,
 }
 
@@ -326,6 +330,8 @@ impl Journal {
             let is_last = at + 1 == parts.len();
             next = Some(load(dir, salt, *part, is_last, next, &mut index)?);
         }
+        let last = index.parts.last_key_value().map(|(_, part)| part.file.metadata()).transpose()?;
+        let room = Room::after(last.map_or(0, |held| held.len()), sizes.room);
         let journal = Self {
             dir: dir.to_path_buf(),
             sizes,
@@ -333,6 +339,7 @@ impl Journal {
                 sequence: next.unwrap_or(0),
                 leaving: Vec::new(),
                 leaving_part: 0,
+                room,
                 failed: None,
             }),
             unsaved: Mutex::default(),
@@ -360,6 +367,7 @@ impl Journal {
             .read(true)
             .write(true)
             .open(part_path(&self.dir, number))?;
+        Room::after(0, self.sizes.room).prepare(&file);
         sync_dir(&self.dir)?;
         let part = Part {
             file: Arc::new(file),
@@ -450,6 +458,9 @@ impl Journal {
     fn write_group(&self, writer: &mut Writer, records: Vec<Record>) -> Result<(), StorageError> {
         let (mut number, mut file, mut len) = self.active()?;
         if len >= self.sizes.part {
+            writer.room.give_back(&file, len)?;
+            file.sync_all()?;
+            writer.room = Room::after(0, self.sizes.room);
             number = number
                 .checked_add(1)
                 .ok_or_else(|| StorageError::Database("the log has too many files".to_string()))?;
@@ -474,7 +485,7 @@ impl Journal {
         }
         let mut raw = Header::write(self.salt, writer.sequence, &body)?.to_vec();
         raw.append(&mut body);
-        file.write_all_at(&raw, len)?;
+        writer.room.write(&file, &raw, len)?;
         file.sync_data()?;
         writer.sequence += 1;
 
@@ -608,6 +619,9 @@ fn load(
             .filter(|(sequence, _)| next.is_none_or(|next| next == *sequence))
             .and_then(|(sequence, body)| Some((sequence, body.len(), read_records(body)?)));
         let Some((sequence, size, records)) = group else {
+            if is_last && is_blank(&file, at as u64, raw.len() as u64)? {
+                break;
+            }
             let is_torn = is_last && !has_later_group(salt, &raw[at..], next.unwrap_or(0));
             if !is_torn {
                 return Err(damaged(&path, at));

@@ -86,10 +86,10 @@ fn open_logs(dir: &std::path::Path) -> Result<Logs, StorageError> {
     Logs::open(&dir.join("log"))
 }
 
-fn random_node() -> Result<NodeId, StorageError> {
+pub(crate) fn random_number() -> Result<u64, StorageError> {
     let mut raw = [0u8; 8];
     oaktree_crypto::fill_random(&mut raw).map_err(unavailable)?;
-    Ok(NodeId::from_le_bytes(raw) >> 1)
+    Ok(u64::from_le_bytes(raw))
 }
 
 fn save_identity(config: &ClusterConfig, identity: &Identity) -> Result<(), StorageError> {
@@ -137,7 +137,7 @@ impl Cluster {
         let known = read_identity(&config)?;
         let node = match &known {
             Some(identity) => identity.node,
-            None => random_node()?,
+            None => random_number()? >> 1,
         };
         let own = Member {
             id: node,
@@ -164,7 +164,7 @@ impl Cluster {
             links,
             replicas: RwLock::default(),
             hints: Mutex::default(),
-            lent: Lent::default(),
+            lent: Lent::new()?,
             forgotten: Mutex::default(),
             revisions: watch::channel(0).0,
             blobs: RwLock::default(),
@@ -343,8 +343,8 @@ impl Cluster {
             return Ok(());
         };
         replica.raft.shutdown().await.map_err(unavailable)?;
-        std::fs::remove_file(shard_file(&self.config.dir, shard))?;
         self.logs.remove(shard).await?;
+        std::fs::remove_file(shard_file(&self.config.dir, shard))?;
         tracing::info!(shard, "moved away");
         Ok(())
     }
@@ -549,14 +549,6 @@ impl Cluster {
 
     pub fn blobs(&self) -> Option<Arc<SegmentCas>> {
         self.blobs.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub async fn leave(self: &Arc<Self>, node: NodeId, lost: bool) -> Result<(), StorageError> {
-        match self.ask_shard(SHARED, Ask::Leave(node, lost)).await?.1 {
-            Reply::Done => Ok(()),
-            Reply::Conflict(reason) => Err(StorageError::Conflict(reason)),
-            other => Err(unavailable(format!("unexpected answer: {other:?}"))),
-        }
     }
 
     async fn hand_over(&self) {

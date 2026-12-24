@@ -410,7 +410,7 @@ async fn nodes_come_go_and_are_replaced() -> Tested {
     net.settle().await?;
     fill(&net, 3, 100).await?;
     let (first, second) = (net.node(0)?.own().id, net.node(1)?.own().id);
-    net.node(2)?.leave(first, false).await?;
+    net.remove(first, false, 2).await?;
     let left = net.node(2)?;
     eventually("the first node to leave", || {
         left.layout().is_ok_and(|layout| !layout.nodes.contains_key(&first))
@@ -421,7 +421,7 @@ async fn nodes_come_go_and_are_replaced() -> Tested {
     fill(&net, 1, 200).await?;
     let newest = net.add().await?;
     net.stop(1).await;
-    net.node(newest)?.leave(second, true).await?;
+    net.remove(second, true, newest).await?;
     let left = net.node(newest)?;
     eventually("the lost node to be replaced", || {
         left.layout().is_ok_and(|layout| {
@@ -475,7 +475,7 @@ async fn contents_survive_the_loss_of_the_node_that_took_them() -> Tested {
     assert!(put(&net, 0, 200).await.is_err(), "a lonely node took something");
     all_there(&net, 2, &unrelated).await?;
     let known = net.node(2)?;
-    known.leave(lost, true).await?;
+    net.remove(lost, true, 2).await?;
     eventually("copies to be made again", || {
         known.layout().is_ok_and(|layout| layout.nodes.len() == 4 && layout.is_settled())
     })

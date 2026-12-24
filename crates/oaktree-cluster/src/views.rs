@@ -1,4 +1,4 @@
-use crate::node::Cluster;
+use crate::node::{Cluster, random_number};
 use crate::replica::unavailable;
 use crate::state::View;
 use crate::wire::{Ask, Reply};
@@ -12,13 +12,19 @@ use std::time::{Duration, Instant};
 const LENT_FOR: Duration = Duration::from_secs(60);
 const MOST_LENT: usize = 65_536;
 
-#[derive(Default)]
 pub struct Lent {
     next: AtomicU64,
     views: Mutex<HashMap<u64, (Arc<View>, Instant)>>,
 }
 
 impl Lent {
+    pub fn new() -> Result<Self, StorageError> {
+        Ok(Self {
+            next: AtomicU64::new(random_number()?),
+            views: Mutex::default(),
+        })
+    }
+
     pub fn lend(&self, view: View) -> Result<u64, StorageError> {
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         if views.len() >= MOST_LENT {

@@ -1,4 +1,5 @@
 use crate::command::{Answer, Command, Oak, TxId, decode, encode};
+use crate::replica::unavailable;
 use oaktree_storage::meta_store::{
     RECORDS, apply_commit, apply_writes, check_guards, database_error, load_records, open_tables,
     read_record, read_revision, scan_records,
@@ -34,8 +35,9 @@ const REMEMBER: u64 = 50_000;
 const MOST_FENCES: usize = 512;
 const EXPIRED: TxId = 0;
 const IN_PROGRESS: &str = "a change in progress";
-const FLUSH_AFTER_ENTRIES: u64 = 4096;
-const FLUSH_AFTER: Duration = Duration::from_secs(5);
+const FLUSH_AFTER_ENTRIES: u64 = 8192;
+const FLUSH_AFTER: Duration = Duration::from_secs(30);
+const CACHE_BYTES: usize = 128 << 20;
 const IMAGE_PART: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,14 +349,21 @@ where
     Ok(all)
 }
 
+fn early_by() -> Result<Duration, StorageError> {
+    let mut raw = [0u8; 2];
+    oaktree_crypto::fill_random(&mut raw).map_err(unavailable)?;
+    Ok(FLUSH_AFTER.mul_f64(f64::from(u16::from_le_bytes(raw)) / f64::from(u16::MAX)))
+}
+
 impl Writer {
     fn read(transaction: &ReadTransaction) -> Result<Self, StorageError> {
+        let now = Instant::now();
         Ok(Self {
             held: read_all(transaction, HELD)?,
             fences: read_all(transaction, FENCES)?,
             applied: read_applied(transaction)?.0.map_or(0, |id| id.index),
             since_flush: 0,
-            flushed_at: Instant::now(),
+            flushed_at: now.checked_sub(early_by()?).unwrap_or(now),
         })
     }
 }
@@ -369,7 +378,7 @@ fn open(path: &Path) -> Result<Database, StorageError> {
         DONE_ORDER.name(),
         FENCES.name(),
     ];
-    let database = open_tables(path, &known)?;
+    let database = open_tables(path, &known, CACHE_BYTES)?;
     let transaction = database.begin_write().map_err(database_error)?;
     transaction.open_table(RECORDS).map_err(database_error)?;
     transaction.open_table(RAFT).map_err(database_error)?;

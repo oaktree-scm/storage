@@ -22,6 +22,13 @@ fn config() -> SegmentCasConfig {
     }
 }
 
+fn roomy() -> SegmentCasConfig {
+    SegmentCasConfig {
+        room_bytes: 4096,
+        ..config()
+    }
+}
+
 fn sample(n: usize) -> Vec<u8> {
     let mut data = format!("object {n} ").into_bytes();
     let mut state = n as u64 + 1;
@@ -200,6 +207,39 @@ fn a_torn_tail_is_kept_aside_and_earlier_objects_survive() -> TestResult {
 }
 
 #[test]
+fn a_write_torn_inside_its_reserved_room_costs_nothing_else() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let origin = dir.path().join("origin");
+    let stored = fill(&origin, 8)?;
+    let len = fs::metadata(pack(&origin, 1))?.len();
+    for cut in 0..=len {
+        let copy = dir.path().join("copy");
+        copy_store(&origin, &copy)?;
+        let file = OpenOptions::new().write(true).open(pack(&copy, 1))?;
+        file.set_len(cut)?;
+        file.set_len(len + 5000)?;
+        fs::remove_file(index(&copy, 1))?;
+        let cas = SegmentCas::open(&copy, roomy())?;
+        assert!(cas.recovery_report().damaged_ranges.is_empty(), "cut at {cut}");
+        let mut left: Stored =
+            stored.clone().into_iter().filter(|(id, _)| cas.contains(id)).collect();
+        assert_eq!(left.len(), cas.object_count());
+        assert!(cut < len || left.len() == stored.len());
+        let data = sample(99);
+        left.insert(cas.put(ObjectKind::Chunk, &data)?, data);
+        drop(cas);
+        let cas = SegmentCas::open(&copy, roomy())?;
+        assert!(cas.recovery_report().quarantined_files.is_empty());
+        assert_all_present(&cas, &left)?;
+        cas.seal()?;
+        assert_eq!(fs::metadata(pack(&copy, 1))?.len(), cas.total_stored_bytes());
+        drop(cas);
+        fs::remove_dir_all(&copy)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn stored_content_that_imitates_frames_cannot_hide_real_objects() -> TestResult {
     let dir = tempfile::tempdir()?;
     let inner = dir.path().join("inner");
@@ -249,7 +289,7 @@ fn packs_rotate_and_reopen_across_segments() -> TestResult {
     let dir = tempfile::tempdir()?;
     let cfg = SegmentCasConfig {
         max_segment_bytes: 2048,
-        ..config()
+        ..roomy()
     };
     let cas = Arc::new(SegmentCas::open(dir.path(), cfg)?);
     let mut workers = Vec::new();
@@ -302,7 +342,7 @@ fn crash_child_writer() -> TestResult {
     let Some(root) = std::env::var_os(CHILD_STORE) else {
         return Ok(());
     };
-    let cas = Arc::new(SegmentCas::open(root, config())?);
+    let cas = Arc::new(SegmentCas::open(root, roomy())?);
     let mut workers = Vec::new();
     for worker in 0..4usize {
         let cas = Arc::clone(&cas);
@@ -344,7 +384,7 @@ fn killing_a_writer_never_loses_an_acknowledged_object() -> TestResult {
         child.kill()?;
         child.wait()?;
         acknowledged.extend(reader.join().map_err(|_| "reader panicked")?);
-        let cas = SegmentCas::open(dir.path(), config())?;
+        let cas = SegmentCas::open(dir.path(), roomy())?;
         assert!(cas.recovery_report().damaged_ranges.is_empty());
         for id in &acknowledged {
             cas.get(id)?;

@@ -10,6 +10,7 @@ use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use crate::StorageError;
+use crate::room::{Room, is_blank};
 use crate::scrub::Health;
 use crate::source::{Copies, Upstream};
 use crate::pack_format::{
@@ -75,6 +76,7 @@ pub struct SegmentCasConfig {
     pub shard_count: usize,
     pub max_object_bytes: usize,
     pub max_segment_bytes: u64,
+    pub room_bytes: u64,
     pub sync_writes: bool,
     pub min_free_bytes: u64,
     pub lock_wait_ms: u64,
@@ -88,6 +90,7 @@ impl Default for SegmentCasConfig {
             shard_count: 64,
             max_object_bytes: 64 * 1024 * 1024,
             max_segment_bytes: 1024 * 1024 * 1024,
+            room_bytes: 0,
             sync_writes: true,
             min_free_bytes: 64 * 1024 * 1024,
             lock_wait_ms: 10_000,
@@ -205,6 +208,7 @@ struct Segment {
     index: File,
     pack_len: u64,
     index_len: u64,
+    room: Room,
 }
 
 struct WriteState {
@@ -870,7 +874,8 @@ impl SegmentCas {
         if added.is_empty() {
             return Ok(None);
         }
-        writer.segment.pack.write_all_at(&buf, start)?;
+        let Segment { pack, room, .. } = &mut writer.segment;
+        room.write(pack, &buf, start)?;
         writer.segment.pack_len = offset;
         writer.unpublished.append(&mut added);
         writer.appended += 1;
@@ -1041,8 +1046,13 @@ impl SegmentCas {
     }
 
     fn rotate_segment(&self, writer: &mut WriteState) -> Result<(), StorageError> {
-        let pack = Arc::clone(&writer.segment.pack);
-        if let Err(reason) = self.sync_pack(&pack) {
+        let used = writer.segment.pack_len;
+        let Segment { pack, room, .. } = &mut writer.segment;
+        let closed = room
+            .give_back(pack, used)
+            .map_err(|e| format!("a full pack could not be closed: {e}"))
+            .and_then(|()| self.sync_pack(pack));
+        if let Err(reason) = closed {
             writer.failed = Some(reason.clone());
             return Err(StorageError::StoreUnavailable(reason));
         }
@@ -1202,6 +1212,9 @@ fn open_segment(
     let pack = options.open(segment_path(root, number, "oakpack"))?;
     let mut index = options.open(segment_path(root, number, "oakidx"))?;
     let pack_len = pack.metadata()?.len();
+    if pack_len == 0 {
+        Room::after(0, config.room_bytes).prepare(&pack);
+    }
 
     let mut raw_index = Vec::new();
     index.read_to_end(&mut raw_index)?;
@@ -1209,7 +1222,13 @@ fn open_segment(
     let trusted = records.len();
 
     let max_stored = config.max_object_bytes as u64 + 4096;
-    let scan = scan_pack(&pack, indexed_end, pack_len, max_stored)?;
+    let mut scan = scan_pack(&pack, indexed_end, pack_len, max_stored)?;
+    let ends_blank = is_blank(&pack, scan.valid_end, pack_len)?;
+    if ends_blank && scan.valid_end < pack_len {
+        while let Some(torn) = scan.events.pop_if(|last| last.slot == IndexSlot::Damage) {
+            scan.valid_end = torn.offset;
+        }
+    }
     records.extend(scan.events.iter().map(|e| IndexRecord {
         offset: e.offset,
         len: e.len,
@@ -1237,10 +1256,15 @@ fn open_segment(
         }
     }
 
-    if scan.valid_end < pack_len {
+    let is_whole = ends_blank && is_blank(&pack, scan.valid_end, pack_len)?;
+    let mut room = Room::after(pack_len, config.room_bytes);
+    if is_whole && config.room_bytes == 0 {
+        room.give_back(&pack, scan.valid_end)?;
+    }
+    if !is_whole {
         let saved = quarantine_tail(root, number, &pack, scan.valid_end, pack_len)?;
         recovery.quarantined_files.push(saved);
-        pack.set_len(scan.valid_end)?;
+        room.give_back(&pack, scan.valid_end)?;
         pack.sync_all()?;
     }
 
@@ -1261,6 +1285,7 @@ fn open_segment(
         index,
         pack_len: scan.valid_end,
         index_len,
+        room,
     })
 }
 

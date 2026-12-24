@@ -4,6 +4,7 @@ pub mod meta_store;
 pub mod mvcc_catalog;
 mod pack_format;
 pub mod placement;
+pub mod room;
 pub mod scrub;
 pub mod segment_cas;
 pub mod source;

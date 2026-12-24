@@ -337,10 +337,11 @@ impl Snapshot for RedbSnapshot {
 }
 
 const CLOSING: Duration = Duration::from_secs(3);
+const CACHE_BYTES: usize = 1 << 30;
 
 pub fn open_database(path: &Path) -> Result<Database, StorageError> {
     let known = [RECORDS.name()];
-    let database = open_tables(path, &known)?;
+    let database = open_tables(path, &known, CACHE_BYTES)?;
     let transaction = database.begin_read().map_err(database_error)?;
     let is_new = transaction.list_tables().map_err(database_error)?.next().is_none();
     drop(transaction);
@@ -352,12 +353,16 @@ pub fn open_database(path: &Path) -> Result<Database, StorageError> {
     Ok(database)
 }
 
-pub fn open_tables(path: &Path, known: &[&str]) -> Result<Database, StorageError> {
+pub fn open_tables(
+    path: &Path,
+    known: &[&str],
+    cache_bytes: usize,
+) -> Result<Database, StorageError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let database = wait_for_store(CLOSING, || {
-        Database::create(path).map_err(|error| match error {
+        Database::builder().set_cache_size(cache_bytes).create(path).map_err(|error| match error {
             redb::DatabaseError::DatabaseAlreadyOpen => {
                 StorageError::StoreBusy(path.display().to_string())
             }

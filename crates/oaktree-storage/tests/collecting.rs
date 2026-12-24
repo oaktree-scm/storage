@@ -59,11 +59,21 @@ fn unwanted_objects_are_removed_and_the_rest_stay_readable() -> Tested {
             }
             Ok(())
         });
+        let writer = scope.spawn(|| -> Result<Vec<ObjectId>, StorageError> {
+            let mut written = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let next = 1000 + written.len() as u32;
+                written.push(cas.put(ObjectKind::Chunk, &contents(next))?);
+            }
+            Ok(written)
+        });
         let mut still: HashSet<ObjectId> = unwanted.clone();
         still.remove(&ids[1]);
         let second = cas.collect(&still, Duration::ZERO);
         stop.store(true, Ordering::Relaxed);
         drop(reader.join().map(|read| assert!(read.is_ok(), "{read:?}")));
+        let written = writer.join().unwrap_or_else(|_| Ok(Vec::new()));
+        assert!(written.is_ok_and(|ids| !ids.is_empty() && ids.iter().all(|id| cas.get(id).is_ok())));
         second
     })?;
     assert_eq!(second.removed, 99);

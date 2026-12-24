@@ -7,7 +7,7 @@ use crate::state::ShardState;
 use crate::turns::Turns;
 use crate::wire::{Ask, Member, Reply, Shape};
 use oaktree_storage::StorageError;
-use oaktree_storage::placement::Shard;
+use oaktree_storage::placement::{SHARED, Shard};
 use openraft::async_runtime::{Instant as _, WatchReceiver};
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::{BasicNode, ChangeMembers, Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
@@ -118,13 +118,14 @@ impl Replica {
 
     pub fn is_staying(&self) -> bool {
         let metrics = self.raft.metrics();
-        let is_voter = metrics
-            .borrow_watched()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .any(|id| id == self.own);
-        is_voter && !self.is_moving_away.load(Ordering::Acquire)
+        let metrics = metrics.borrow_watched();
+        let members = metrics.membership_config.membership();
+        let keeps_copy = if self.shard == SHARED {
+            members.get_node(&self.own).is_some()
+        } else {
+            members.voter_ids().any(|id| id == self.own)
+        };
+        keeps_copy && !self.is_moving_away.load(Ordering::Acquire)
     }
 
     pub fn leader(&self) -> Option<Member> {
