@@ -6,7 +6,7 @@ use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use support::history::{Done, check};
 use support::{Net, Tested, blocking, eventually};
@@ -317,6 +317,59 @@ async fn a_lost_leader_is_replaced_quickly() -> Tested {
     assert!(cut < Duration::from_secs(5), "{cut:?}");
     assert!(stopped < Duration::from_secs(2), "{stopped:?}");
     Ok(())
+}
+
+fn work_until(
+    catalog: &MvccCatalog,
+    at: usize,
+    is_over: &AtomicBool,
+) -> Result<(Duration, usize), StorageError> {
+    let (mut longest, mut rounds) = (Duration::ZERO, 0);
+    while !is_over.load(Ordering::Relaxed) {
+        let start = Instant::now();
+        let owned: Vec<(String, String)> =
+            catalog.look(|tx| tx.list("repo.filled", "", None, 9999))?;
+        assert_eq!(owned.len(), 100);
+        catalog.transact(|tx| -> Result<(), StorageError> {
+            let key = format!("r{}/count", rounds % 7 + at * 7);
+            let before: usize = tx.get("repo.counted", &key)?.unwrap_or(0);
+            assert_eq!(before, rounds / 7, "node {at} forgot a write");
+            tx.put("repo.counted", &key, &(before + 1))
+        })?;
+        longest = longest.max(start.elapsed());
+        rounds += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok((longest, rounds))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_goes_on_while_shards_move() -> Tested {
+    trace();
+    let mut net = Net::start(3, 6).await?;
+    fill(&net, 0, 0).await?;
+    net.settle().await?;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let mut reading = Vec::new();
+    for at in 0..5 {
+        if at > 2 {
+            net.add().await?;
+        }
+        let (catalog, is_over) = (net.catalog(at)?, Arc::clone(&is_over));
+        reading.push(tokio::task::spawn_blocking(move || work_until(&catalog, at, &is_over)));
+    }
+    let nodes = (0..5).map(|at| net.node(at)).collect::<Tested<Vec<_>>>()?;
+    let moved = eventually("the shards to be spread out", || {
+        nodes.iter().all(|node| node.replicas().len() < 7)
+    })
+    .await;
+    is_over.store(true, Ordering::Relaxed);
+    for (at, work) in reading.into_iter().enumerate() {
+        let (longest, rounds) = work.await??;
+        eprintln!("node {at}: {rounds} rounds, the longest took {longest:?}");
+        assert!(longest < Duration::from_secs(3), "node {at}: {longest:?}");
+    }
+    moved
 }
 
 async fn fill(net: &Net, at: usize, from: u32) -> Tested {

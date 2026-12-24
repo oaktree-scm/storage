@@ -17,7 +17,7 @@ pub use mvcc_catalog::{
     DerivedSlot, EVENTS, Event, MvccCatalog, NewEvent, OPLOG, REFS, RefCasRequest, RefOpLogEntry,
 };
 pub use transaction::{
-    AppendIndex, DERIVED, LARGEST_PAGE, Transaction, event_stream, parse_object_id,
+    AppendIndex, DERIVED, LARGEST_PAGE, Transaction, derived_subject, event_stream, parse_object_id,
 };
 pub use segment_cas::{
     DamagedRange, IntegrityReport, LOCK_FILE, ObjectKind, RawCasWireFrame, RecoveryReport, SegmentCas,
@@ -68,7 +68,7 @@ pub enum StorageError {
         expected: Option<oaktree_crypto::ObjectId>,
         actual: Option<oaktree_crypto::ObjectId>,
     },
-    #[error("this needs something that is only on the server: {0}")]
+    #[error("not available right now: {0}")]
     Unavailable(String),
     #[error("another change got there first: {0}")]
     Conflict(String),

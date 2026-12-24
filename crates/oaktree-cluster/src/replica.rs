@@ -13,6 +13,7 @@ use openraft::errors::{ClientWriteError, RaftError};
 use openraft::{BasicNode, ChangeMembers, Config, Raft, ReadPolicy, ServerState, SnapshotPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,7 @@ pub struct Replica {
     catching_up: Arc<Turns<Result<(), String>>>,
     fresh_as_of: Mutex<Option<Instant>>,
     shaping: tokio::sync::Mutex<()>,
+    is_moving_away: AtomicBool,
 }
 
 fn settings() -> Result<Arc<Config>, StorageError> {
@@ -94,6 +96,7 @@ impl Replica {
             catching_up: Arc::default(),
             fresh_as_of: Mutex::default(),
             shaping: tokio::sync::Mutex::default(),
+            is_moving_away: AtomicBool::new(false),
         }))
     }
 
@@ -107,6 +110,21 @@ impl Replica {
 
     pub fn leads(&self) -> bool {
         self.raft.metrics().borrow_watched().state == ServerState::Leader
+    }
+
+    pub fn set_moving_away(&self, is_moving_away: bool) {
+        self.is_moving_away.store(is_moving_away, Ordering::Release);
+    }
+
+    pub fn is_staying(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let is_voter = metrics
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|id| id == self.own);
+        is_voter && !self.is_moving_away.load(Ordering::Acquire)
     }
 
     pub fn leader(&self) -> Option<Member> {

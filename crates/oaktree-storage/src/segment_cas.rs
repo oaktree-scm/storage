@@ -387,6 +387,16 @@ impl SegmentCas {
         (0..self.shards.len()).filter_map(|number| self.ids_of_shard(number)).flatten().collect()
     }
 
+    pub fn ids_of(&self, kind: ObjectKind) -> Vec<ObjectId> {
+        let mut found = Vec::new();
+        for shard in &self.shards {
+            let entries = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+            let own = entries.iter().filter(|(_, entry)| entry.header.kind == kind);
+            found.extend(own.map(|(id, _)| *id));
+        }
+        found
+    }
+
     fn entry_for(&self, id: &ObjectId) -> Option<IndexEntry> {
         self.shard_for(id)
             .entries
@@ -598,6 +608,11 @@ impl SegmentCas {
             return Err(StorageError::CorruptFrame("expected blob descriptor kind".to_string()));
         }
         Ok(BlobDescriptor::decode_canonical(&object.data)?)
+    }
+
+    pub fn has_whole_blob(&self, blob_id: &ObjectId) -> Result<bool, StorageError> {
+        Ok(self.contains(blob_id)
+            && self.blob_descriptor(blob_id)?.chunk_ids().iter().all(|part| self.contains(part)))
     }
 
     pub fn blob_size(&self, blob_id: &ObjectId) -> Result<u64, StorageError> {
@@ -1015,6 +1030,14 @@ impl SegmentCas {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.sealed_bytes = writer.sealed_bytes.saturating_sub(size);
         sync_dir(&self.root)
+    }
+
+    pub fn seal(&self) -> Result<(), StorageError> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.segment.pack_len == 0 {
+            return Ok(());
+        }
+        self.rotate_segment(&mut writer)
     }
 
     fn rotate_segment(&self, writer: &mut WriteState) -> Result<(), StorageError> {

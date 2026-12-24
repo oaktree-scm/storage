@@ -168,11 +168,7 @@ impl Drop for ClusterView {
 
 impl Cluster {
     fn open_view(self: &Arc<Self>, shard: Shard, since: Instant) -> Result<Opened, StorageError> {
-        if let Some(replica) = self.replica(shard) {
-            if !replica.is_fresh(since) {
-                let (own, held) = (Arc::clone(self), Arc::clone(&replica));
-                self.wait(async move { own.caught_up(&held).await })??;
-            }
+        if let Some(replica) = self.fresh_replica(shard, since)? {
             return Ok(Opened::Here(replica.state.view()?));
         }
         let own = Arc::clone(self);

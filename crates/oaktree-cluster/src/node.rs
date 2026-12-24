@@ -284,16 +284,21 @@ impl Cluster {
         handle
     }
 
-    pub(crate) async fn caught_up(&self, held: &Arc<Replica>) -> Result<(), StorageError> {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            match held.catch_up().await {
-                Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                outcome => return outcome,
-            }
+    pub(crate) fn fresh_replica(
+        &self,
+        shard: Shard,
+        since: Instant,
+    ) -> Result<Option<Arc<Replica>>, StorageError> {
+        let Some(held) = self.replica(shard).filter(|held| held.is_staying()) else {
+            return Ok(None);
+        };
+        if held.is_fresh(since) {
+            return Ok(Some(held));
         }
+        self.wait(async move {
+            let caught_up = tokio::time::timeout(SLOW_ANSWER, held.catch_up()).await;
+            matches!(caught_up, Ok(Ok(()))).then_some(held)
+        })
     }
 
     pub fn wait<T: Send + 'static>(

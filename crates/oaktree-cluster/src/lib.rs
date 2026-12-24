@@ -9,6 +9,7 @@ pub mod operator;
 pub mod peers;
 pub mod placement;
 pub mod replica;
+mod spread;
 pub mod state;
 pub mod store;
 mod turns;

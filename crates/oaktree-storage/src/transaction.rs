@@ -344,6 +344,11 @@ pub fn parse_sequence(key: &str) -> Result<u64, StorageError> {
         .ok_or_else(|| StorageError::Database("stream entry has no sequence number".to_string()))
 }
 
+pub fn derived_subject(key: &str) -> Result<ObjectId, StorageError> {
+    let subject = key.split('\0').nth(2).and_then(|text| text.parse().ok());
+    subject.ok_or_else(|| StorageError::CorruptFrame(format!("{key:?} names no object")))
+}
+
 pub fn parse_object_id(bytes: &[u8]) -> Result<ObjectId, StorageError> {
     let raw: [u8; 32] = bytes
         .try_into()

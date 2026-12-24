@@ -1,15 +1,16 @@
 use crate::command::{Command, NodeId};
 use crate::node::Cluster;
 use crate::replica::unavailable;
+use crate::spread::spread;
 use crate::state::View;
 use crate::store::{ClusterStore, now_ns};
 use crate::wire::{Ask, Member, Reply, Shape};
 use futures_util::{StreamExt, stream};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
-use oaktree_storage::placement::{SHARED, Shard};
+use oaktree_storage::placement::{SHARED, Shard, Shards};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
@@ -74,11 +75,6 @@ fn blob_weight(id: &ObjectId, node: NodeId) -> u64 {
     mixed
 }
 
-fn weight(shard: Shard, node: NodeId) -> [u8; 32] {
-    let name = format!("oaktree.place.v1\0{shard}\0{node}");
-    *hash_domain(HashDomain::Token, name.as_bytes()).as_bytes()
-}
-
 impl Layout {
     pub fn read(view: &View) -> Result<Self, StorageError> {
         let mut layout = Self::default();
@@ -137,27 +133,27 @@ impl Layout {
             .collect()
     }
 
-    fn wanted(&self, shard: Shard, copies: usize) -> (Placement, Shape) {
-        let mut staying: Vec<&Member> = self.staying().collect();
-        staying.sort_by_key(|member| std::cmp::Reverse(weight(shard, member.id)));
-        let voters: BTreeSet<Member> = staying.iter().take(copies).copied().cloned().collect();
-        let learners: BTreeSet<Member> = match shard {
-            SHARED => staying.iter().skip(copies).copied().chain(self.leaving()).cloned().collect(),
-            _ => BTreeSet::new(),
+    fn wanted(&self, shards: Shards, copies: usize) -> BTreeMap<Shard, (Placement, Shape)> {
+        let place = |shard| self.places.get(&shard).map(|place| place.nodes.clone());
+        let now = shards.all().map(|shard| (shard, place(shard).unwrap_or_default())).collect();
+        let staying = self.staying().map(|member| member.id).collect();
+        let shape = |shard, nodes: &[NodeId]| {
+            let mut voters: Vec<Member> =
+                nodes.iter().filter_map(|id| Some(self.nodes.get(id)?.member.clone())).collect();
+            let mut learners = voters.split_off(voters.len().min(copies));
+            if shard == SHARED {
+                learners.extend(self.leaving().cloned());
+            }
+            Shape {
+                voters: voters.into_iter().collect(),
+                learners: learners.into_iter().collect(),
+                leader: nodes.first().copied(),
+            }
         };
-        let place = Placement {
-            nodes: staying
-                .iter()
-                .take(if shard == SHARED { usize::MAX } else { copies })
-                .map(|member| member.id)
-                .collect(),
-        };
-        let shape = Shape {
-            voters,
-            learners,
-            leader: staying.first().map(|member| member.id),
-        };
-        (place, shape)
+        spread(&now, &staying, copies)
+            .into_iter()
+            .map(|(shard, nodes)| (shard, (Placement { nodes: nodes.clone() }, shape(shard, &nodes))))
+            .collect()
     }
 }
 
@@ -263,6 +259,9 @@ impl Cluster {
                 let wanted = shard == SHARED
                     || place.is_some_and(|place| place.nodes.contains(&self.own().id));
                 let held = self.replica(shard);
+                if let Some(replica) = held.as_ref().filter(|_| place.is_some()) {
+                    replica.set_moving_away(!wanted);
+                }
                 if wanted {
                     unwanted.remove(&shard);
                     if held.is_none() {
@@ -358,11 +357,7 @@ impl Cluster {
 
     async fn arrange(self: &Arc<Self>) -> Result<(), StorageError> {
         let layout = self.layout()?;
-        let wanted: Vec<_> = self
-            .shards()
-            .all()
-            .map(|shard| (shard, layout.wanted(shard, self.copies())))
-            .collect();
+        let wanted = layout.wanted(self.shards(), self.copies());
         let news: Vec<(Shard, Placement)> = wanted
             .iter()
             .filter(|(shard, (place, _))| layout.places.get(shard) != Some(place))
