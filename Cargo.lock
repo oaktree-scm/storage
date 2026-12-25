@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-cluster"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1107,8 +1107,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-core"
-version = "0.1.0"
-source = "git+https://github.com/oaktree-scm/core?tag=v0.1.0#b909cd67ca239235044a454fb1fa6b89c7c707a4"
+version = "0.1.1"
+source = "git+https://github.com/oaktree-scm/core?tag=v0.1.1#6026df21e054b69f955143eacb8ffa8e9a810810"
 dependencies = [
  "oaktree-crypto",
  "oaktree-guard",
@@ -1121,8 +1121,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-crypto"
-version = "0.1.0"
-source = "git+https://github.com/oaktree-scm/core?tag=v0.1.0#b909cd67ca239235044a454fb1fa6b89c7c707a4"
+version = "0.1.1"
+source = "git+https://github.com/oaktree-scm/core?tag=v0.1.1#6026df21e054b69f955143eacb8ffa8e9a810810"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1150,8 +1150,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-dial"
-version = "0.1.0"
-source = "git+https://github.com/oaktree-scm/core?tag=v0.1.0#b909cd67ca239235044a454fb1fa6b89c7c707a4"
+version = "0.1.1"
+source = "git+https://github.com/oaktree-scm/core?tag=v0.1.1#6026df21e054b69f955143eacb8ffa8e9a810810"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1159,12 +1159,12 @@ dependencies = [
 
 [[package]]
 name = "oaktree-guard"
-version = "0.1.0"
-source = "git+https://github.com/oaktree-scm/guard?tag=v0.1.0#d42274f2eadb37e7db48b0af26bc636fd1482d21"
+version = "0.1.1"
+source = "git+https://github.com/oaktree-scm/guard?tag=v0.1.1#62a013fdaccd46f1e86f7c46938a633e96239b17"
 
 [[package]]
 name = "oaktree-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "oaktree-core",
