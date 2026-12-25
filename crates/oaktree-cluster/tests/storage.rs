@@ -82,3 +82,27 @@ fn records_are_loaded_in_parts_that_arrive_in_time() {
     assert_eq!(parts.concat(), page);
     assert_eq!(helpings(Vec::new()), [Vec::new()]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_never_starts_by_believing_in_an_entry_it_does_not_hold() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let id = |term: u64, index: u64| LogIdOf::<Oak>::new(LeaderIdOf::<Oak>::new_committed(term, 1), index);
+    for (shard, told, believed) in [
+        (1, id(1, 2), Some(id(1, 2))),
+        (2, id(1, 9), None),
+        (3, id(2, 3), None),
+    ] {
+        let logs = Logs::open(dir.path())?;
+        let mut log = logs.shard(shard)?;
+        for index in 1..=3 {
+            log.append([large(index, 10)], IOFlushed::noop()).await?;
+        }
+        log.save_committed(Some(told)).await?;
+        log.append([large(4, 10)], IOFlushed::noop()).await?;
+        log.save_vote(&openraft::vote::RaftVote::from_leader_id(LeaderIdOf::<Oak>::new_committed(5, 1), false)).await?;
+        drop((log, logs));
+        let logs = Logs::open(dir.path())?;
+        assert_eq!(logs.shard(shard)?.read_committed().await?, believed, "shard {shard}");
+    }
+    Ok(())
+}

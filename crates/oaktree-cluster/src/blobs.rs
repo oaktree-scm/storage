@@ -178,6 +178,28 @@ impl PeerBlobs {
         Ok(())
     }
 
+    async fn held_elsewhere(&self, layout: &Layout, mut ids: Vec<ObjectId>) -> Vec<ObjectId> {
+        let copies = self.cluster.copies();
+        let mut unsure = HashSet::new();
+        for part in ids.chunks(CHECK_AT_ONCE) {
+            let mut holders: BTreeMap<NodeId, (Member, Vec<ObjectId>)> = BTreeMap::new();
+            for id in part {
+                for member in layout.holders(id).into_iter().take(copies) {
+                    holders.entry(member.id).or_insert((member, Vec::new())).1.push(*id);
+                }
+            }
+            let answers = holders.into_values().map(|(member, ids)| async move {
+                match self.ask(&member, Lane::Quick, Ask::Have(ids.clone()), TIME_TO_LIST).await {
+                    Ok(Reply::Missing(missing)) => missing,
+                    _ => ids,
+                }
+            });
+            unsure.extend(join_all(answers).await.into_iter().flatten());
+        }
+        ids.retain(|id| !unsure.contains(id));
+        ids
+    }
+
     async fn spread(&self, frames: &[RawCasWireFrame]) -> Result<(), StorageError> {
         let layout = self.cluster.layout()?;
         let known: HashMap<ObjectId, &RawCasWireFrame> =
@@ -391,7 +413,8 @@ impl Copies for PeerBlobs {
         }
         let copies = self.cluster.copies();
         let is_spare = |id: &&ObjectId| !layout.is_holder(self.own(), id, copies);
-        Ok(held.iter().filter(is_spare).copied().collect())
+        let spare: Vec<ObjectId> = held.iter().filter(is_spare).copied().collect();
+        self.cluster.wait_here(async { Ok(self.held_elsewhere(&layout, spare).await) })
     }
 }
 

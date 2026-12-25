@@ -153,11 +153,22 @@ impl Logs {
             .map(|raw| decode::<EntryOf<Oak>>(&raw))
             .transpose()?
             .map(|entry| entry.log_id);
+        let told: Option<LogIdOf<Oak>> =
+            fact(COMMITTED).map(|raw| decode(&raw)).transpose()?.flatten();
+        let committed = match told {
+            Some(id) if purged.is_some_and(|purged| id <= purged) => told,
+            Some(id) => {
+                let held = journal.read(shard, id.index, id.index.saturating_add(1))?;
+                let held = held.first().map(|raw| decode::<EntryOf<Oak>>(raw)).transpose()?;
+                told.filter(|told| held.is_some_and(|entry| entry.log_id == *told))
+            }
+            None => None,
+        };
         let lane = Lane {
             close: BTreeMap::new(),
             bytes: 0,
             vote: fact(VOTE).map(|raw| decode(&raw)).transpose()?,
-            committed: fact(COMMITTED).map(|raw| decode(&raw)).transpose()?.flatten(),
+            committed,
             last: last.or(purged),
             purged,
         };

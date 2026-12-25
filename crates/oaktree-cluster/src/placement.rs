@@ -390,7 +390,7 @@ impl Cluster {
         let steps = wanted.into_iter().map(|(shard, (_, shape))| self.move_closer(shard, shape));
         let outcomes: Vec<bool> = stream::iter(steps).buffered(STEPS_AT_ONCE).collect().await;
         let has_moved = outcomes.into_iter().all(|is_there| is_there);
-        if has_moved && (layout.is_settled() || self.blobs().is_none()) {
+        if has_moved && (layout.is_settled() || self.keeps_no_objects()) {
             for (id, _) in layout.nodes.iter().filter(|(_, node)| node.leaving) {
                 let place = node_place(*id);
                 self.change(move |tx| tx.delete(SPACE, &place)).await?;

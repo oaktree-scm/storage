@@ -69,6 +69,7 @@ pub struct Cluster {
     blobs: RwLock<Option<Arc<SegmentCas>>>,
     stop: watch::Sender<bool>,
     is_leaving: AtomicBool,
+    no_objects: AtomicBool,
     runtime: Handle,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -186,6 +187,7 @@ impl Cluster {
             blobs: RwLock::default(),
             stop: watch::channel(false).0,
             is_leaving: AtomicBool::new(false),
+            no_objects: AtomicBool::new(false),
             runtime: Handle::current(),
             tasks: Mutex::default(),
             config,
@@ -601,6 +603,14 @@ impl Cluster {
                 _ = stopping.wait_for(|stop| *stop) => Err(unavailable("this node is stopping")),
             }
         })
+    }
+
+    pub fn leave_objects_to_a_bucket(&self) {
+        self.no_objects.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn keeps_no_objects(&self) -> bool {
+        self.no_objects.load(Ordering::Acquire)
     }
 
     pub(crate) fn offer_blobs(&self, cas: Arc<SegmentCas>) {
