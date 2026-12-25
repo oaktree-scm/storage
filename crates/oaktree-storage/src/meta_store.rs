@@ -51,11 +51,12 @@ pub struct Commit {
     pub guards: Vec<Guard>,
     pub writes: BTreeMap<String, Option<Vec<u8>>>,
     pub appends: Vec<Append>,
+    pub adds: BTreeMap<String, u64>,
 }
 
 impl Commit {
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty() && self.appends.is_empty()
+        self.writes.is_empty() && self.appends.is_empty() && self.adds.is_empty()
     }
 
     pub fn size(&self) -> usize {
@@ -65,7 +66,8 @@ impl Commit {
         });
         let writes = self.writes.iter().map(|(key, value)| key.len() + value.as_ref().map_or(0, Vec::len));
         let appends = self.appends.iter().map(|append| append.stream.len() + append.bytes.len());
-        guards.chain(writes).chain(appends).sum()
+        let adds = self.adds.keys().map(|key| key.len() + size_of::<u64>());
+        guards.chain(writes).chain(appends).chain(adds).sum()
     }
 }
 
@@ -146,6 +148,10 @@ pub fn range_fingerprint(page: &[(String, Versioned)]) -> ObjectId {
         seen.extend_from_slice(&record.version.to_le_bytes());
     }
     hash_domain(HashDomain::Token, &seen)
+}
+
+pub fn read_total(record: Option<&Versioned>) -> u64 {
+    record.and_then(|held| serde_json::from_slice(&held.bytes).ok()).unwrap_or(0)
 }
 
 pub fn stream_key(stream: &str, sequence: u64) -> String {
@@ -283,6 +289,12 @@ pub fn apply_writes(
                 table.remove(key.as_str()).map_err(database_error)?;
             }
         }
+    }
+    for (key, amount) in &commit.adds {
+        let total = read_total(read_record(table, key)?.as_ref()).saturating_add(*amount);
+        table
+            .insert(key.as_str(), encode(revision, total.to_string().as_bytes()).as_slice())
+            .map_err(database_error)?;
     }
     let mut sequences = Vec::with_capacity(commit.appends.len());
     for append in &commit.appends {

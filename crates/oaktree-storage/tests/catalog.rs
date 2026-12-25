@@ -116,6 +116,31 @@ fn concurrent_increments_never_lose_an_update() -> TestResult {
 }
 
 #[test]
+fn totals_grow_without_anyone_waiting() -> TestResult {
+    let (_dir, catalog) = open()?;
+    let attempts = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for amount in 0..25 {
+                    let done = catalog.transact(|tx: &mut Transaction| {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        let before = tx.total("space", "total")?;
+                        tx.add("space", "total", amount)?;
+                        assert_eq!(tx.total("space", "total")?, before + amount);
+                        Ok::<_, StorageError>(())
+                    });
+                    assert!(done.is_ok());
+                }
+            });
+        }
+    });
+    assert_eq!(attempts.load(Ordering::Relaxed), 200);
+    assert_eq!(catalog.get_json::<u64>("space", "total")?, Some(8 * 300));
+    Ok(())
+}
+
+#[test]
 fn locked_refs_hostile_names_and_old_stores_are_refused() -> TestResult {
     let (dir, catalog) = open()?;
     catalog.compare_and_swap_ref(change("tags/v1", None, Some(id("one"))))?;

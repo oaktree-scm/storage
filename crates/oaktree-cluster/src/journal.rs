@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
-const FORMAT: &str = "oak-log-1";
+const FORMAT: &str = "oak-log-2";
 const FORMAT_FILE: &str = "FORMAT";
 const MAGIC: [u8; 4] = *b"OKJ1";
 const GROUP_HEADER: usize = 24;

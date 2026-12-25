@@ -63,6 +63,9 @@ impl Cluster {
         for (key, value) in commit.writes {
             parts.entry(shards.of_key(&key)).or_default().writes.insert(key, value);
         }
+        for (key, amount) in commit.adds {
+            parts.entry(shards.of_key(&key)).or_default().adds.insert(key, amount);
+        }
         let mut placed = Vec::with_capacity(commit.appends.len());
         for append in commit.appends {
             let shard = shards.of_key(&append.stream);

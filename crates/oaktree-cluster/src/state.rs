@@ -69,8 +69,8 @@ pub enum Image {
     Stored(Incoming),
 }
 
-fn streams(part: &Commit) -> impl Iterator<Item = &str> {
-    part.appends.iter().map(|append| append.stream.as_str())
+fn added_to(part: &Commit) -> impl Iterator<Item = &str> {
+    part.appends.iter().map(|append| &append.stream).chain(part.adds.keys()).map(String::as_str)
 }
 
 fn in_stream(key: &str, stream: &str) -> bool {
@@ -79,7 +79,7 @@ fn in_stream(key: &str, stream: &str) -> bool {
 }
 
 fn writes_key(part: &Commit, key: &str) -> bool {
-    part.writes.contains_key(key) || streams(part).any(|stream| in_stream(key, stream))
+    part.writes.contains_key(key) || added_to(part).any(|stream| in_stream(key, stream))
 }
 
 fn writes_under(part: &Commit, prefix: &str) -> bool {
@@ -87,7 +87,7 @@ fn writes_under(part: &Commit, prefix: &str) -> bool {
         .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
         .next()
         .is_some_and(|(key, _)| key.starts_with(prefix))
-        || streams(part).any(|stream| {
+        || added_to(part).any(|stream| {
             format!("{stream}\0").starts_with(prefix) || in_stream(prefix, stream)
         })
 }

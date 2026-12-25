@@ -10,9 +10,10 @@ use oaktree_crypto::ObjectId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 const SWEEP_PAGE: usize = 500;
@@ -20,10 +21,11 @@ pub const REFS: &str = "repo.refs";
 pub const REF_LOCKS: &str = "repo.ref_locks";
 pub const OPLOG: &str = "repo.oplog";
 pub const EVENTS: &str = "log.events";
-const MAX_CONFLICT_RETRIES: usize = 64;
-const ATTEMPTS_BEFORE_QUEUEING: usize = 3;
+const ATTEMPTS_BEFORE_QUEUEING: usize = 2;
+const QUEUES: usize = 64;
 const SHORTEST_PAUSE: Duration = Duration::from_micros(500);
-const LONGEST_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_PAUSE: Duration = Duration::from_millis(8);
+const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DerivedSlot {
@@ -87,9 +89,53 @@ pub struct RefCasRequest<'a> {
     pub reason: &'a str,
 }
 
+struct Turns {
+    queues: [Mutex<()>; QUEUES],
+    hasher: RandomState,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            queues: std::array::from_fn(|_| Mutex::default()),
+            hasher: RandomState::default(),
+        }
+    }
+}
+
+impl Turns {
+    fn wait_for(&self, subject: &str) -> MutexGuard<'_, ()> {
+        let place = self.hasher.hash_one(subject) as usize % QUEUES;
+        self.queues[place].lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Pause {
+    next: Duration,
+    until: Instant,
+}
+
+impl Pause {
+    fn new() -> Self {
+        Self {
+            next: SHORTEST_PAUSE,
+            until: Instant::now() + PATIENCE,
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        if Instant::now() > self.until {
+            return false;
+        }
+        std::thread::sleep(self.next);
+        self.next = (self.next * 2).min(LONGEST_PAUSE);
+        true
+    }
+}
+
 pub struct MvccCatalog {
     store: Arc<dyn MetaStore>,
-    contended: Mutex<()>,
+    turns: Turns,
     known: Arc<Known>,
 }
 
@@ -101,7 +147,7 @@ impl MvccCatalog {
     pub fn with_store(store: Arc<dyn MetaStore>) -> Self {
         Self {
             store,
-            contended: Mutex::new(()),
+            turns: Turns::default(),
             known: Arc::default(),
         }
     }
@@ -222,16 +268,16 @@ impl MvccCatalog {
     ) -> Result<(T, C), E> {
         let mut last = String::new();
         let mut turn = None;
-        let mut pause = SHORTEST_PAUSE;
-        for attempt in 0..MAX_CONFLICT_RETRIES {
+        let mut pause = Pause::new();
+        for attempt in 0.. {
+            if attempt == ATTEMPTS_BEFORE_QUEUEING && takes_turns {
+                turn = Some(self.turns.wait_for(&last));
+                pause = Pause::new();
+            } else if attempt >= ATTEMPTS_BEFORE_QUEUEING && !pause.take() {
+                break;
+            }
             if attempt > 0 {
                 renew();
-            }
-            if attempt == ATTEMPTS_BEFORE_QUEUEING && takes_turns {
-                turn = Some(self.contended.lock().unwrap_or_else(|e| e.into_inner()));
-            } else if attempt >= ATTEMPTS_BEFORE_QUEUEING {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(LONGEST_PAUSE);
             }
             let mut transaction = self.begin()?;
             let outcome = work(&mut transaction);
@@ -398,15 +444,13 @@ impl MvccCatalog {
         if facts.is_empty() {
             return Ok(());
         }
-        let mut pause = SHORTEST_PAUSE;
-        for _ in 1..MAX_CONFLICT_RETRIES {
+        let mut pause = Pause::new();
+        loop {
             match self.store.commit_facts(facts.clone()) {
-                Err(StorageError::Conflict(_)) => std::thread::sleep(pause),
+                Err(StorageError::Conflict(_)) if pause.take() => {}
                 outcome => return outcome,
             }
-            pause = (pause * 2).min(LONGEST_PAUSE);
         }
-        self.store.commit_facts(facts)
     }
 
     pub fn get_json<T: DeserializeOwned>(

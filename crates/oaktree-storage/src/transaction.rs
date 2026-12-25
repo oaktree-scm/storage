@@ -1,7 +1,7 @@
 use crate::StorageError;
 use crate::known::Known;
 use crate::meta_store::{
-    Append, Commit, Guard, Snapshot, counter_key, range_fingerprint, stream_key,
+    Append, Commit, Guard, Snapshot, counter_key, range_fingerprint, read_total, stream_key,
 };
 use crate::mvcc_catalog::{
     DerivedSlot, EVENTS, NewEvent, OPLOG, REF_LOCKS, REFS, RefCasRequest, RefOpLogEntry,
@@ -29,6 +29,7 @@ pub struct Transaction {
     ranges: Vec<Guard>,
     writes: BTreeMap<String, Option<Vec<u8>>>,
     appends: Vec<Append>,
+    adds: BTreeMap<String, u64>,
     disturbance: OnceCell<String>,
 }
 
@@ -70,6 +71,7 @@ impl Transaction {
             ranges: Vec::new(),
             writes: BTreeMap::new(),
             appends: Vec::new(),
+            adds: BTreeMap::new(),
             disturbance: OnceCell::new(),
         }
     }
@@ -94,6 +96,7 @@ impl Transaction {
             guards: records.chain(self.ranges).collect(),
             writes: self.writes,
             appends: self.appends,
+            adds: self.adds,
         }
     }
 
@@ -281,6 +284,19 @@ impl Transaction {
         Ok(next)
     }
 
+    pub fn total(&self, space: &str, key: &str) -> Result<u64, StorageError> {
+        let key = record_key(space, key)?;
+        let kept = self.noting(self.snapshot.read(&key))?;
+        let added = self.adds.get(&key).copied().unwrap_or(0);
+        Ok(read_total(kept.as_ref()).saturating_add(added))
+    }
+
+    pub fn add(&mut self, space: &str, key: &str, amount: u64) -> Result<(), StorageError> {
+        let total = self.adds.entry(record_key(space, key)?).or_default();
+        *total = total.saturating_add(amount);
+        Ok(())
+    }
+
     pub fn emit(&mut self, event: &NewEvent) -> Result<AppendIndex, StorageError> {
         let stream = event_stream(&event.owner)?;
         Ok(self.append(stream, serde_json::to_vec(event)?))
@@ -349,29 +365,6 @@ impl Transaction {
         };
         let stream = record_key(OPLOG, repo_ns)?;
         Ok(self.append(stream, serde_json::to_vec(&entry)?))
-    }
-
-    pub fn derived(
-        &mut self,
-        slot: DerivedSlot,
-        changeset_id: &ObjectId,
-        subkey: &str,
-    ) -> Result<Option<ObjectId>, StorageError> {
-        self.read_raw(&derived_key(slot, changeset_id, subkey)?)?
-            .map(|bytes| parse_object_id(&bytes))
-            .transpose()
-    }
-
-    pub fn put_derived(
-        &mut self,
-        slot: DerivedSlot,
-        changeset_id: &ObjectId,
-        subkey: &str,
-        derived_id: &ObjectId,
-    ) -> Result<(), StorageError> {
-        let key = derived_key(slot, changeset_id, subkey)?;
-        self.write_raw(key, Some(derived_id.as_bytes().to_vec()));
-        Ok(())
     }
 
     pub fn last_sequence(&self, stream: &str) -> Result<u64, StorageError> {

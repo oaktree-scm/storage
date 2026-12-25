@@ -20,6 +20,7 @@ fn commit() -> Commit {
         ],
         writes: BTreeMap::from([("c".to_string(), Some(vec![1, 2])), ("d".to_string(), None)]),
         appends: vec![Append { stream: "e".to_string(), bytes: vec![3] }],
+        adds: BTreeMap::from([("f".to_string(), 700)]),
     }
 }
 
