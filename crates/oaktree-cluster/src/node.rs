@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::{AbortHandle, JoinHandle, block_in_place};
 
 const PATIENCE: Duration = Duration::from_secs(15);
 const TIME_TO_ANSWER: Duration = Duration::from_secs(10);
@@ -368,7 +368,10 @@ impl Cluster {
                 stop = stopping.wait_for(|stop| *stop) => drop(stop),
             }
         });
-        heard.recv().map_err(|_| unavailable("the cluster is stopping"))
+        let on_a_worker = Handle::try_current()
+            .is_ok_and(|own| own.runtime_flavor() == RuntimeFlavor::MultiThread);
+        let answer = if on_a_worker { block_in_place(|| heard.recv()) } else { heard.recv() };
+        answer.map_err(|_| unavailable("the cluster is stopping"))
     }
 
     pub(crate) async fn hold(self: &Arc<Self>, shard: Shard) -> Result<Arc<Replica>, StorageError> {

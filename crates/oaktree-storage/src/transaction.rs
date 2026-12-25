@@ -11,9 +11,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 pub const LARGEST_PAGE: usize = 1000;
+const MOST_AT_ONCE: usize = 64;
 pub const DERIVED: &str = "derived";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,34 @@ impl Transaction {
             .into_iter()
             .map(|(key, bytes)| Ok((key[space_len..].to_string(), serde_json::from_slice(&bytes)?)))
             .collect()
+    }
+
+    pub fn each<T: DeserializeOwned>(
+        &mut self,
+        space: &str,
+        key_prefix: &str,
+        after_key: Option<&str>,
+        at_once: usize,
+        mut work: impl FnMut(String, T, usize) -> ControlFlow<()>,
+    ) -> Result<(), StorageError> {
+        let prefix = record_key(space, key_prefix)?;
+        let mut after = after_key.map(|key| record_key(space, key)).transpose()?;
+        let space_len = space.len() + 1;
+        let at_once = at_once.clamp(1, MOST_AT_ONCE);
+        loop {
+            let some = self.scan_raw(&prefix, after.as_deref(), at_once)?;
+            let is_last = some.len() < at_once;
+            after = some.last().map(|(key, _)| key.clone());
+            for (key, bytes) in some {
+                let item = serde_json::from_slice(&bytes)?;
+                if work(key[space_len..].to_string(), item, bytes.len()).is_break() {
+                    return Ok(());
+                }
+            }
+            if is_last {
+                return Ok(());
+            }
+        }
     }
 
     pub fn scan_raw(
