@@ -95,7 +95,7 @@ pub fn read_image(
         Image::Stored(path) => {
             return Err(StorageError::Unavailable(format!(
                 "{} is still being received",
-                path.display()
+                path.0.display()
             )));
         }
     }

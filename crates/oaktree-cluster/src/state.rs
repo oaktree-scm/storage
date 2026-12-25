@@ -66,7 +66,7 @@ pub enum ImagePart {
 
 pub enum Image {
     Live(ReadTransaction),
-    Stored(PathBuf),
+    Stored(Incoming),
 }
 
 fn streams(part: &Commit) -> impl Iterator<Item = &str> {
@@ -577,11 +577,11 @@ impl ShardState {
         }))
     }
 
-    pub fn incoming(&self) -> Result<PathBuf, StorageError> {
+    pub fn incoming(&self) -> Result<Incoming, StorageError> {
         let mut raw = [0u8; 8];
         oaktree_crypto::fill_random(&mut raw)
             .map_err(|e| StorageError::Unavailable(e.to_string()))?;
-        Ok(self.path.with_extension(format!("{:016x}.incoming", u64::from_le_bytes(raw))))
+        Ok(Incoming(self.path.with_extension(format!("{:016x}.incoming", u64::from_le_bytes(raw)))))
     }
 
     pub fn install(&self, meta: &SnapshotMetaOf<Oak>, image: Image) -> Result<(), StorageError> {
@@ -603,7 +603,7 @@ impl ShardState {
         };
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut database = self.database.write().unwrap_or_else(|e| e.into_inner());
-        let fresh = open(&incoming, &self.trouble)?;
+        let fresh = open(&incoming.0, &self.trouble)?;
         let transaction = fresh.begin_write().map_err(database_error)?;
         {
             let mut raft = transaction.open_table(RAFT).map_err(database_error)?;
@@ -612,7 +612,7 @@ impl ShardState {
                 .map_err(database_error)?;
         }
         transaction.commit().map_err(database_error)?;
-        std::fs::rename(&incoming, &self.path)?;
+        std::fs::rename(&incoming.0, &self.path)?;
         if let Some(parent) = self.path.parent() {
             sync_dir(parent)?;
         }
@@ -691,19 +691,23 @@ pub fn send_image(transaction: &ReadTransaction, sink: Sink<'_>) -> Result<(), S
     send_table(transaction, DONE_ORDER, |at, id| (at, id, 24), ImagePart::DoneOrder, sink)
 }
 
+pub struct Incoming(pub PathBuf);
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
 pub struct ImageBuilder {
-    path: PathBuf,
     database: Database,
+    path: Incoming,
 }
 
 impl ImageBuilder {
-    pub fn new(path: PathBuf) -> Result<Self, StorageError> {
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
+    pub fn new(path: Incoming) -> Result<Self, StorageError> {
         Ok(Self {
-            database: open(&path, &Trouble::default())?,
+            database: open(&path.0, &Trouble::default())?,
             path,
         })
     }
@@ -744,7 +748,7 @@ impl ImageBuilder {
         transaction.commit().map_err(database_error)
     }
 
-    pub fn finish(self) -> Result<PathBuf, StorageError> {
+    pub fn finish(self) -> Result<Incoming, StorageError> {
         let transaction = self.database.begin_write().map_err(database_error)?;
         transaction
             .open_table(RAFT)

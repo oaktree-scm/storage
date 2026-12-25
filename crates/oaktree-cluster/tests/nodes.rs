@@ -1,9 +1,11 @@
 mod support;
 
+use oaktree_cluster::state::{Image, send_image};
 use oaktree_cluster::wire::{Ask, Member, Reply};
 use oaktree_crypto::ObjectId;
 use oaktree_storage::placement::SHARED;
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
+use openraft::async_runtime::WatchReceiver;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -717,5 +719,133 @@ async fn a_node_the_leader_cannot_reach_still_gets_its_work_done() -> Tested {
     })
     .await??;
     assert!(began.elapsed() < Duration::from_secs(4), "it took {:?}", began.elapsed());
+    Ok(())
+}
+
+async fn forget_old_logs(net: &Net, at: usize) -> Tested {
+    let node = net.node(at)?;
+    for replica in (SHARED..=net.shards).filter_map(|shard| node.replica(shard)) {
+        let upto = replica.state.applied_index();
+        replica.raft.trigger().snapshot().await?;
+        let seen = replica.raft.metrics();
+        eventually("an image to be ready", || {
+            seen.borrow_watched().snapshot.as_ref().is_some_and(|id| id.index() >= upto)
+        })
+        .await?;
+        replica.raft.trigger().purge_log(upto).await?;
+        eventually("the old log to go", || {
+            seen.borrow_watched().purged.as_ref().is_some_and(|id| id.index() >= upto)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn fill_well(net: &Net, at: usize, from: u32) -> Tested {
+    let catalog = net.catalog(at)?;
+    blocking(move || {
+        for id in from..from + 100 {
+            catalog.transact(|tx| -> Result<(), StorageError> {
+                tx.put("sys.filled", &format!("{id:04}"), &id)?;
+                (0..4).try_for_each(|part| {
+                    tx.put("repo.filled", &format!("r{id}/{part}"), &"y".repeat(20_000))
+                })
+            })?;
+        }
+        Ok::<_, StorageError>(())
+    })
+    .await??;
+    Ok(())
+}
+
+fn held(net: &Net, at: usize, shard: u32) -> Tested<String> {
+    let replica = net.node(at)?.replica(shard).ok_or("no such shard here")?;
+    let (meta, image) = replica.state.image()?.ok_or("nothing is held")?;
+    let Image::Live(transaction) = image else {
+        return Err("not a live image".into());
+    };
+    let mut all = format!("{:?}\n", meta.last_membership.membership());
+    send_image(&transaction, &mut |part| {
+        all.push_str(&format!("{part:?}\n"));
+        Ok(())
+    })?;
+    Ok(all)
+}
+
+async fn is_the_same_everywhere(net: &Net, nodes: &[usize]) -> Tested {
+    for shard in SHARED..=net.shards {
+        eventually("every node to hold the same", || {
+            let all: Vec<Option<String>> = nodes.iter().map(|at| held(net, *at, shard).ok()).collect();
+            all[0].is_some() && all.iter().all(|one| *one == all[0])
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_fell_far_behind_gets_a_whole_copy_even_through_trouble() -> Tested {
+    trace();
+    let mut net = Net::start(3, 2).await?;
+    net.settle().await?;
+    fill_well(&net, 0, 0).await?;
+    net.stop(2).await;
+    fill_well(&net, 1, 100).await?;
+    let mut dice = Dice(u64::from(std::process::id()) | 1);
+    let mut broken = 0;
+    for round in 0..5 {
+        for at in [0, 1] {
+            forget_old_logs(&net, at).await?;
+        }
+        net.wake(2).await?;
+        let started = Instant::now();
+        while net.half_done(2)? == 0 && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_micros(300)).await;
+        }
+        broken += usize::from(net.half_done(2)? > 0);
+        tokio::time::sleep(Duration::from_millis(dice.below(20) as u64)).await;
+        if round % 2 == 1 {
+            let sender = net.leader(1).filter(|at| *at < 2).unwrap_or(0);
+            net.stop(sender).await;
+            net.wake(sender).await?;
+            net.settle().await?;
+            eventually("every broken copy to be cleaned up", || {
+                net.half_done(2).is_ok_and(|left| left == 0)
+            })
+            .await?;
+        }
+        net.stop(2).await;
+        fill(&net, 0, 300 + 100 * round).await?;
+    }
+    for at in [0, 1] {
+        forget_old_logs(&net, at).await?;
+    }
+    net.wake(2).await?;
+    is_the_same_everywhere(&net, &[0, 1, 2]).await?;
+    assert!(broken > 2, "only {broken} copies were cut short");
+
+    let newest = net.add().await?;
+    let lost = net.node(1)?.own().id;
+    net.stop(1).await;
+    net.remove(lost, true, 0).await?;
+    let left = net.node(0)?;
+    eventually("the lost node to be replaced", || {
+        left.layout().is_ok_and(|layout| {
+            layout.nodes.len() == 3 && layout.places.values().all(|place| place.nodes.len() == 3)
+        })
+    })
+    .await?;
+    net.settle().await?;
+    is_the_same_everywhere(&net, &[0, 2, newest]).await?;
+    assert_eq!(net.half_done(newest)?, 0);
+    let catalog = net.catalog(newest)?;
+    let found = blocking(move || {
+        catalog.look(|tx| -> Result<_, StorageError> {
+            let owned: Vec<(String, String)> = tx.list("repo.filled", "", None, 9999)?;
+            Ok(owned.iter().filter(|(_, text)| text.len() == 20_000).count())
+        })
+    })
+    .await??;
+    assert_eq!((found, count(&net, newest).await?), (800, (700, 1300)));
     Ok(())
 }

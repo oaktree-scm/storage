@@ -4,7 +4,7 @@ use crate::link::{Answerer, ImageReader, Lane, Links, serve};
 use crate::log::Logs;
 use crate::placement::Layout;
 use crate::replica::{Replica, unavailable};
-use crate::state::{Image, ImageBuilder};
+use crate::state::{Image, ImageBuilder, Incoming};
 use crate::store::now_ns;
 use crate::views::Lent;
 use crate::wire::{Ask, Founded, HeldShard, ImageFrame, Member, Reply, Status};
@@ -804,11 +804,10 @@ impl Cluster {
         let Some(replica) = self.replica(shard) else {
             return Ok(Reply::Elsewhere(None));
         };
-        let path = replica.state.incoming()?;
+        let place = replica.state.incoming()?;
         let (parts, mut inbox) = mpsc::channel(4);
-        let building = path.clone();
-        let builder = tokio::task::spawn_blocking(move || -> Result<PathBuf, StorageError> {
-            let mut builder = ImageBuilder::new(building)?;
+        let builder = tokio::task::spawn_blocking(move || -> Result<Incoming, StorageError> {
+            let mut builder = ImageBuilder::new(place)?;
             while let Some(part) = inbox.blocking_recv() {
                 match part {
                     ImageFrame::Part(part) => builder.add(part)?,
@@ -827,16 +826,9 @@ impl Cluster {
             }
         }
         drop(parts);
-        let built = match builder.await.map_err(unavailable)? {
-            Ok(built) => built,
-            Err(error) => {
-                drop(std::fs::remove_file(path));
-                return Err(error);
-            }
-        };
         let snapshot = Snapshot {
             meta,
-            snapshot: Image::Stored(built),
+            snapshot: Image::Stored(builder.await.map_err(unavailable)??),
         };
         let response =
             replica.raft.install_full_snapshot(vote, snapshot).await.map_err(unavailable)?;

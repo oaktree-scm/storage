@@ -37,7 +37,7 @@ pub struct Net {
     cuts: watch::Sender<Cuts>,
     network: u8,
     key: LinkKey,
-    shards: u32,
+    pub shards: u32,
 }
 
 fn ip(network: u8, node: usize) -> IpAddr {
@@ -174,6 +174,12 @@ impl Net {
         self.nodes[at].cluster = Some(cluster);
         self.nodes[at].cas = Some(cas);
         Ok(())
+    }
+
+    pub fn half_done(&self, at: usize) -> Tested<usize> {
+        let files = std::fs::read_dir(self.nodes[at].config.dir.join("shards"))?;
+        let is_incoming = |path: std::path::PathBuf| path.extension().is_some_and(|kind| kind == "incoming");
+        Ok(files.flatten().filter(|file| is_incoming(file.path())).count())
     }
 
     pub fn cas(&self, at: usize) -> Tested<Arc<SegmentCas>> {
