@@ -1,3 +1,6 @@
+mod crash;
+
+use crash::{copy_while_open, needs_a_walk};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -8,12 +11,15 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{ObjectKind, SegmentCas, SegmentCasConfig, StorageError};
+use oaktree_storage::{
+    Commit, MetaStore, ObjectKind, RedbStore, SegmentCas, SegmentCasConfig, StorageError,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type Stored = BTreeMap<ObjectId, Vec<u8>>;
 
 const CHILD_STORE: &str = "OAK_TEST_CRASH_STORE";
+const LARGE_STORE: u64 = 256 << 20;
 
 fn config() -> SegmentCasConfig {
     SegmentCasConfig {
@@ -391,5 +397,30 @@ fn killing_a_writer_never_loses_an_acknowledged_object() -> TestResult {
         }
     }
     assert!(acknowledged.len() > 50, "only {} writes ran", acknowledged.len());
+    Ok(())
+}
+
+#[test]
+fn a_large_store_that_lost_power_reopens_whole_without_a_walk() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("catalog.redb");
+    let store = RedbStore::open(&path)?;
+    let put = |at: u8| {
+        let writes = BTreeMap::from([(format!("{at:03}"), Some(vec![at; 33 << 20]))]);
+        store.commit(Commit { writes, ..Commit::default() })
+    };
+    let mut count = 0;
+    while fs::metadata(&path)?.len() <= LARGE_STORE {
+        put(count)?;
+        count += 1;
+    }
+    for at in [count, 0] {
+        put(at)?;
+        let crashed = copy_while_open(&path, "crashed.redb")?;
+        assert!(!needs_a_walk(&crashed)?, "after writing {at}");
+        let held = store.snapshot()?.scan("", None, usize::MAX)?;
+        let reopened = RedbStore::open(&crashed)?.snapshot()?.scan("", None, usize::MAX)?;
+        assert!(held == reopened, "after writing {at}");
+    }
     Ok(())
 }

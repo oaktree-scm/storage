@@ -1,3 +1,7 @@
+#[path = "../../oaktree-storage/tests/crash/mod.rs"]
+mod crash;
+
+use crash::{copy_while_open, needs_a_walk};
 use oaktree_cluster::command::{Command, Oak, Proposal};
 use oaktree_cluster::log::{Logs, ShardLog};
 use oaktree_cluster::machine::Machine;
@@ -34,7 +38,7 @@ async fn the_library_accepts_this_storage() -> Result<(), StorageError<Oak>> {
 }
 
 fn large(index: u64, size: usize) -> EntryOf<Oak> {
-    let writes = BTreeMap::from([("k".to_string(), Some(vec![7; size]))]);
+    let writes = BTreeMap::from([(format!("{:04}", index % 1000), Some(vec![7; size]))]);
     let commit = Commit { writes, ..Commit::default() };
     let command = Command::Commit { id: u128::from(index), commit, seen: None };
     let id = LogIdOf::<Oak>::new(LeaderIdOf::<Oak>::new_committed(1, 1), index);
@@ -103,6 +107,35 @@ async fn a_node_never_starts_by_believing_in_an_entry_it_does_not_hold() -> Resu
         drop((log, logs));
         let logs = Logs::open(dir.path())?;
         assert_eq!(logs.shard(shard)?.read_committed().await?, believed, "shard {shard}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shard_that_lost_power_reopens_without_a_walk_and_holds_all_it_flushed() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("3.redb");
+    let state = ShardState::open(path.clone())?;
+    let mut next = 1;
+    let mut apply = |count: u64| {
+        let entries: Vec<_> = (next..next + count).map(|index| large(index, 1000)).collect();
+        next += count;
+        state.apply(&entries)
+    };
+    for (count, is_asked_to_flush) in [(8192, false), (3000, true)] {
+        apply(count)?;
+        if is_asked_to_flush {
+            state.flush()?;
+        }
+        let flushed = (state.applied_index(), state.view()?.scan("", None, usize::MAX)?);
+        for _ in 0..4 {
+            apply(500)?;
+        }
+        let crashed = copy_while_open(&path, "crashed.redb")?;
+        assert!(!needs_a_walk(&crashed)?, "asked to flush: {is_asked_to_flush}");
+        let reopened = ShardState::open(crashed)?;
+        let held = (reopened.applied_index(), reopened.view()?.scan("", None, usize::MAX)?);
+        assert!(held == flushed, "asked to flush: {is_asked_to_flush}");
     }
     Ok(())
 }
