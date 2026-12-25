@@ -3,7 +3,7 @@ use crate::replica::unavailable;
 use crate::state::View;
 use crate::wire::{Ask, Reply};
 use oaktree_storage::placement::Shard;
-use oaktree_storage::{RecordPage, Snapshot, StorageError, Versioned};
+use oaktree_storage::{LARGEST_PAGE, RecordPage, Snapshot, StorageError, Versioned};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,11 +99,24 @@ impl Opened {
         match self {
             Self::Here(view) => view.scan(prefix, after, limit),
             Self::There { address, id, .. } => {
-                let after = after.map(str::to_string);
-                match cluster.ask_now(address, Ask::Scan(*id, prefix.to_string(), after, limit))? {
-                    Reply::Page(page) => Ok(page),
-                    other => Err(unexpected(other)),
+                let mut all = RecordPage::new();
+                let mut at_once = LARGEST_PAGE;
+                while all.len() < limit {
+                    let wanted = at_once.min(limit - all.len());
+                    let from = all.last().map(|(key, _)| key.as_str()).or(after).map(str::to_string);
+                    match cluster.ask_now(address, Ask::Scan(*id, prefix.to_string(), from, wanted))? {
+                        Reply::Page(page) => {
+                            let is_last = page.len() < wanted;
+                            all.extend(page);
+                            if is_last {
+                                break;
+                            }
+                        }
+                        Reply::TooMuch if wanted > 1 => at_once = wanted / 2,
+                        other => return Err(unexpected(other)),
+                    }
                 }
+                Ok(all)
             }
         }
     }

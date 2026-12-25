@@ -14,6 +14,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const LARGEST_MESSAGE: usize = 256 << 20;
+pub const LARGEST_HELPING: usize = 4 << 20;
+
+pub fn size_of(page: &[(String, Versioned)]) -> usize {
+    page.iter().map(|(key, record)| key.len() + record.bytes.len()).sum()
+}
+
+pub fn helpings(page: RecordPage) -> Vec<RecordPage> {
+    let mut all = vec![RecordPage::new()];
+    let mut size = 0;
+    for record in page {
+        let more = size_of(std::slice::from_ref(&record));
+        if size > 0 && size + more > LARGEST_HELPING {
+            all.push(RecordPage::new());
+            size = 0;
+        }
+        size += more;
+        if let Some(last) = all.last_mut() {
+            last.push(record);
+        }
+    }
+    all
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Appended(Result<Option<LogIdOf<Oak>>, Refused>);
@@ -144,6 +166,7 @@ pub enum Reply {
     Elsewhere(Option<Member>),
     Conflict(String),
     Failed(String),
+    TooMuch,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

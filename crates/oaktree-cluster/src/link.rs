@@ -31,7 +31,10 @@ const TIME_TO_CONNECT: Duration = Duration::from_secs(3);
 const TIME_FOR_IMAGE: Duration = Duration::from_secs(3600);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const PING_ANSWER: Duration = Duration::from_secs(3);
+const PING_ANSWER_BEHIND_DATA: Duration = Duration::from_secs(15);
 const IMAGES_AT_ONCE: usize = 4;
+const LARGE: usize = 256 << 10;
+const SLOWEST_BYTES_A_MS: u64 = 1 << 10;
 const WINDOW: u32 = 8 << 20;
 const STREAMS: u32 = 4096;
 const ASK: &str = "/ask";
@@ -95,6 +98,10 @@ pub struct Links {
     slots: Held<HashMap<(String, Lane), Slot>>,
     images: Semaphore,
     news: Held<HashMap<NodeId, News>>,
+}
+
+pub fn time_to_carry(bytes: usize) -> Duration {
+    Duration::from_millis(bytes as u64 / SLOWEST_BYTES_A_MS)
 }
 
 async fn dial(from: Option<IpAddr>, to: SocketAddr) -> io::Result<TcpStream> {
@@ -185,7 +192,11 @@ impl Links {
         }
     }
 
-    async fn connect(&self, address: &str) -> Result<(SendRequest<Outgoing>, NodeId), Failure> {
+    async fn connect(
+        &self,
+        address: &str,
+        lane: Lane,
+    ) -> Result<(SendRequest<Outgoing>, NodeId), Failure> {
         let found = tokio::net::lookup_host(address).await?.collect();
         let tcp = first_to_answer(found, |to| dial(self.from, to))
             .await
@@ -205,7 +216,10 @@ impl Links {
             .initial_stream_window_size(WINDOW)
             .initial_connection_window_size(WINDOW * 4)
             .keep_alive_interval(PING_EVERY)
-            .keep_alive_timeout(PING_ANSWER)
+            .keep_alive_timeout(match lane {
+                Lane::Quick => PING_ANSWER,
+                Lane::Bulk => PING_ANSWER_BEHIND_DATA,
+            })
             .keep_alive_while_idle(true)
             .handshake(TokioIo::new(stream))
             .await?;
@@ -241,7 +255,7 @@ impl Links {
             return Err(reason.clone().into());
         }
         line.sender = None;
-        let connected = match timeout(TIME_TO_CONNECT, self.connect(address)).await {
+        let connected = match timeout(TIME_TO_CONNECT, self.connect(address, lane)).await {
             Ok(connected) => connected,
             Err(_) => Err("it took too long to connect".into()),
         };
@@ -288,8 +302,9 @@ impl Links {
             address: whom.address.to_string(),
             reason,
         };
-        let body = whole(encode(ask).map_err(|e| failed(e.to_string()))?);
-        timeout(limit, self.send(whom, lane, ASK, body))
+        let raw = encode(ask).map_err(|e| failed(e.to_string()))?;
+        let lane = if raw.len() > LARGE { Lane::Bulk } else { lane };
+        timeout(limit + time_to_carry(raw.len()), self.send(whom, lane, ASK, whole(raw)))
             .await
             .map_err(|_| failed("it took too long".to_string()))?
             .map_err(|e| failed(e.to_string()))
@@ -414,7 +429,7 @@ async fn converse(
         .initial_stream_window_size(WINDOW)
         .initial_connection_window_size(WINDOW * 4)
         .keep_alive_interval(PING_EVERY)
-        .keep_alive_timeout(PING_ANSWER)
+        .keep_alive_timeout(PING_ANSWER_BEHIND_DATA)
         .serve_connection(TokioIo::new(stream), service)
         .await?;
     Ok(())

@@ -1,3 +1,4 @@
+use crate::wire::size_of;
 use oaktree_storage::placement::Shard;
 use oaktree_storage::{Commit, Committed, StorageError, Versioned};
 use openraft::BasicNode;
@@ -55,6 +56,18 @@ pub enum Answer {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Proposal(pub Arc<Command>);
+
+impl Proposal {
+    pub fn size(&self) -> usize {
+        match self.0.as_ref() {
+            Command::Commit { commit: part, .. }
+            | Command::Prepare { part, .. }
+            | Command::Decide { part, .. } => part.size(),
+            Command::Load { records, .. } => size_of(records),
+            Command::Settle { .. } | Command::Finish { .. } | Command::Forget { .. } => 0,
+        }
+    }
+}
 
 impl From<Command> for Proposal {
     fn from(command: Command) -> Self {

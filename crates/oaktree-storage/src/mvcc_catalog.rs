@@ -1,6 +1,6 @@
 use crate::StorageError;
 use crate::freshness::renew;
-use crate::meta_store::{Committed, MetaStore, RedbStore, Snapshot};
+use crate::meta_store::{Committed, LARGEST_COMMIT, MetaStore, RedbStore, Snapshot};
 use crate::transaction::{
     LARGEST_PAGE, Transaction, derived_key, event_stream, parse_object_id, parse_sequence, record_key, ref_key,
 };
@@ -189,6 +189,10 @@ impl MvccCatalog {
         let commit = transaction.into_commit();
         if commit.is_empty() {
             return Ok(Committed::default());
+        }
+        let size = commit.size();
+        if size > LARGEST_COMMIT {
+            return Err(StorageError::CommitTooLarge { size, max: LARGEST_COMMIT });
         }
         self.store.commit(commit)
     }

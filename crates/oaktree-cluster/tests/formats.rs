@@ -77,6 +77,7 @@ fn what_nodes_tell_each_other_keeps_its_format() -> Result<(), StorageError> {
         Reply::Frames(vec![frame], vec![id]),
         Reply::Elsewhere(Some(member)),
         Reply::Failed("x".to_string()),
+        Reply::TooMuch,
     ];
     marks.extend(replies.iter().map(mark).collect::<Result<Vec<_>, _>>()?);
     let known: Vec<&str> = include_str!("formats.txt").lines().collect();

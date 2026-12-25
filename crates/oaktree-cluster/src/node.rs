@@ -1,13 +1,13 @@
 use crate::blobs::answer_blobs;
 use crate::command::{Answer, Command, NodeId, Proposal, TxId};
-use crate::link::{Answerer, ImageReader, Lane, Links, serve};
+use crate::link::{Answerer, ImageReader, Lane, Links, serve, time_to_carry};
 use crate::log::Logs;
 use crate::placement::Layout;
 use crate::replica::{Replica, unavailable};
 use crate::state::{Image, ImageBuilder, Incoming};
 use crate::store::now_ns;
 use crate::views::Lent;
-use crate::wire::{Ask, Founded, HeldShard, ImageFrame, Member, Reply, Status};
+use crate::wire::{Ask, Founded, HeldShard, ImageFrame, LARGEST_HELPING, Member, Reply, Status, size_of};
 use oaktree_crypto::LinkKey;
 use oaktree_storage::placement::{SHARED, Shard, Shards};
 use oaktree_storage::{SegmentCas, StorageError, make_dir, write_file_atomic};
@@ -477,19 +477,23 @@ impl Cluster {
         limit: Duration,
         patience: Duration,
     ) -> Result<(String, Reply), StorageError> {
-        let deadline = Instant::now() + patience;
+        let there_and_on = match &ask {
+            Ask::Submit(_, proposal) => time_to_carry(proposal.size()) * 2,
+            _ => Duration::ZERO,
+        };
+        let deadline = Instant::now() + patience + there_and_on;
         let mut pause = Duration::from_millis(5);
         let mut last = format!("nobody holds shard {shard}");
         let ask = &ask;
         let send = |member: Member| async move {
-            let outcome = self.send(&member.address, Lane::Quick, ask, limit).await;
+            let outcome = self.send(&member.address, Lane::Quick, ask, limit + there_and_on).await;
             (member, outcome)
         };
         loop {
             let mut waiting: VecDeque<Member> = self.candidates(shard).into();
             let mut asked = Vec::new();
             let mut open = FuturesUnordered::new();
-            let mut slow = SLOW_ANSWER;
+            let mut slow = SLOW_ANSWER + there_and_on;
             loop {
                 if open.is_empty() {
                     let Some(next) = waiting.pop_front() else {
@@ -531,7 +535,7 @@ impl Cluster {
                 self.set_hint(shard, hint.clone());
                 if let Some(next) = hint {
                     if asked.contains(&next.address) {
-                        slow = NAMED_BUT_SLOW;
+                        slow = NAMED_BUT_SLOW + there_and_on;
                     } else {
                         waiting.retain(|other| other.address != next.address);
                         waiting.push_front(next);
@@ -745,7 +749,12 @@ impl Cluster {
             Ask::Scan(id, prefix, after, limit) => {
                 let view = self.lent.get(id)?;
                 blocking(Box::new(move || {
-                    Ok(Reply::Page(view.scan(&prefix, after.as_deref(), limit)?))
+                    let page = view.scan(&prefix, after.as_deref(), limit)?;
+                    Ok(if page.len() > 1 && size_of(&page) > LARGEST_HELPING {
+                        Reply::TooMuch
+                    } else {
+                        Reply::Page(page)
+                    })
                 }))
                 .await
             }

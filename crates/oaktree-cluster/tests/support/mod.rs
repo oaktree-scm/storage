@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,7 @@ pub struct Node {
 pub struct Net {
     pub nodes: Vec<Node>,
     cuts: watch::Sender<Cuts>,
+    pace: Arc<AtomicU64>,
     network: u8,
     key: LinkKey,
     pub shards: u32,
@@ -48,10 +49,16 @@ async fn copy(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
     mut cuts: watch::Receiver<Cuts>,
+    pace: Arc<AtomicU64>,
     way: (usize, usize),
 ) {
     let mut part = vec![0; 64 * 1024];
+    let mut free_at = tokio::time::Instant::now();
     while let Ok(size @ 1..) = from.read(&mut part).await {
+        if let Some(micros) = (size as u64 * 1_000_000).checked_div(pace.load(Ordering::Relaxed)) {
+            free_at = free_at.max(tokio::time::Instant::now()) + Duration::from_micros(micros);
+            tokio::time::sleep_until(free_at).await;
+        }
         if cuts.wait_for(|cuts| !cuts.contains(&way)).await.is_err()
             || to.write_all(&part[..size]).await.is_err()
         {
@@ -60,7 +67,14 @@ async fn copy(
     }
 }
 
-async fn relay(listener: TcpListener, network: u8, to: usize, target: SocketAddr, cuts: watch::Receiver<Cuts>) {
+async fn relay(
+    listener: TcpListener,
+    network: u8,
+    to: usize,
+    target: SocketAddr,
+    cuts: watch::Receiver<Cuts>,
+    pace: Arc<AtomicU64>,
+) {
     while let Ok((left, from)) = listener.accept().await {
         let IpAddr::V4(from) = from.ip() else { continue };
         let [_, from_network, _, last] = from.octets();
@@ -68,7 +82,7 @@ async fn relay(listener: TcpListener, network: u8, to: usize, target: SocketAddr
         if from_network != network {
             continue;
         }
-        let mut cuts = cuts.clone();
+        let (mut cuts, pace) = (cuts.clone(), Arc::clone(&pace));
         tokio::spawn(async move {
             drop(cuts.wait_for(|cuts| !cuts.contains(&way)).await.map(|_| ()));
             if let Ok(right) = TcpStream::connect(target).await {
@@ -76,8 +90,8 @@ async fn relay(listener: TcpListener, network: u8, to: usize, target: SocketAddr
                 let ((read, write), (inner_read, inner_write)) =
                     (left.into_split(), right.into_split());
                 tokio::select! {
-                    () = copy(read, inner_write, cuts.clone(), way) => {}
-                    () = copy(inner_read, write, cuts, way) => {}
+                    () = copy(read, inner_write, cuts.clone(), Arc::clone(&pace), way) => {}
+                    () = copy(inner_read, write, cuts, pace, way) => {}
                 }
             }
         });
@@ -92,6 +106,7 @@ impl Net {
         let mut net = Self {
             nodes: Vec::new(),
             cuts: watch::channel(Cuts::new()).0,
+            pace: Arc::default(),
             network,
             key: LinkKey::derive(&RootKey::generate()?),
             shards,
@@ -109,7 +124,8 @@ impl Net {
         drop(held);
         let door = TcpListener::bind((own, 0)).await?;
         let address = door.local_addr()?.to_string();
-        tokio::spawn(relay(door, self.network, at, listen, self.cuts.subscribe()));
+        let (cuts, pace) = (self.cuts.subscribe(), Arc::clone(&self.pace));
+        tokio::spawn(relay(door, self.network, at, listen, cuts, pace));
         Ok((listen, address))
     }
 
@@ -226,6 +242,10 @@ impl Net {
                 cuts.insert((to, from));
             }
         });
+    }
+
+    pub fn slow_down_to(&self, bytes_a_second: u64) {
+        self.pace.store(bytes_a_second, Ordering::Relaxed);
     }
 
     pub fn heal(&self) {

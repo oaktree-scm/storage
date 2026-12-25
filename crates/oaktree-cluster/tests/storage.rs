@@ -1,9 +1,17 @@
-use oaktree_cluster::command::Oak;
+use oaktree_cluster::command::{Command, Oak, Proposal};
 use oaktree_cluster::log::{Logs, ShardLog};
 use oaktree_cluster::machine::Machine;
 use oaktree_cluster::state::ShardState;
-use openraft::{ErrorSubject, ErrorVerb, StorageError};
+use oaktree_cluster::wire::helpings;
+use oaktree_storage::{Commit, Versioned};
+use openraft::alias::{EntryOf, LeaderIdOf, LogIdOf};
+use openraft::entry::RaftEntry;
+use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
+use openraft::vote::RaftLeaderIdExt;
+use openraft::{EntryPayload, ErrorSubject, ErrorVerb, StorageError};
 use openraft::testing::log::{StoreBuilder, Suite};
+use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -23,4 +31,54 @@ impl StoreBuilder<Oak, ShardLog, Machine, TempDir> for Builder {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_library_accepts_this_storage() -> Result<(), StorageError<Oak>> {
     Suite::test_all(Builder).await
+}
+
+fn large(index: u64, size: usize) -> EntryOf<Oak> {
+    let writes = BTreeMap::from([("k".to_string(), Some(vec![7; size]))]);
+    let commit = Commit { writes, ..Commit::default() };
+    let command = Command::Commit { id: u128::from(index), commit, seen: None };
+    let id = LogIdOf::<Oak>::new(LeaderIdOf::<Oak>::new_committed(1, 1), index);
+    EntryOf::<Oak>::new(id, EntryPayload::Normal(Proposal::from(command)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_sent_its_log_in_parts_that_arrive_in_time() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let sizes: Vec<usize> = (0..60_u32).map(|at| [100, 900_000, 9_000_000, 10][at as usize % 4]).collect();
+    for is_reopened in [false, true] {
+        let logs = Logs::open(dir.path())?;
+        let mut log = logs.shard(3)?;
+        if !is_reopened {
+            for (index, size) in (1..).zip(&sizes) {
+                log.append([large(index, *size)], IOFlushed::noop()).await?;
+            }
+        }
+        let mut next = 1;
+        let mut parts = 0;
+        while next < 61 {
+            let part = log.limited_get_log_entries(next, 61).await?;
+            let indexes: Vec<u64> = part.iter().map(|entry| entry.log_id.index).collect();
+            assert_eq!(indexes, (next..next + part.len() as u64).collect::<Vec<_>>());
+            let bytes: usize = indexes.iter().map(|index| sizes[*index as usize - 1]).sum();
+            assert!(part.len() == 1 || (part.len() > 1 && bytes <= 4 << 20), "{indexes:?}");
+            next += part.len() as u64;
+            parts += 1;
+        }
+        assert_eq!(parts, 31, "small entries travel together");
+    }
+    Ok(())
+}
+
+#[test]
+fn records_are_loaded_in_parts_that_arrive_in_time() {
+    let page: Vec<_> = [9_000_000, 10, 3_000_000, 2_000_000, 5, 5_000_000, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(at, size)| (format!("{at}"), Versioned { version: 1, bytes: vec![0; size] }))
+        .collect();
+    let parts = helpings(page.clone());
+    let lengths: Vec<usize> = parts.iter().map(Vec::len).collect();
+    assert_eq!(lengths, [1, 2, 2, 1, 1]);
+    assert_eq!(parts.concat(), page);
+    assert_eq!(helpings(Vec::new()), [Vec::new()]);
 }

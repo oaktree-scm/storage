@@ -33,6 +33,15 @@ pub enum Record {
     Remove(Shard),
 }
 
+impl Record {
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Entry(_, _, bytes) | Self::Fact(_, _, bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Sizes {
     pub part: u64,
@@ -403,6 +412,13 @@ impl Journal {
             Some(index) => Ok(self.read(shard, index, index.saturating_add(1))?.pop()),
             None => Ok(None),
         }
+    }
+
+    pub fn sizes(&self, shard: Shard, start: u64, end: u64) -> Vec<usize> {
+        let index = self.index();
+        let held = index.held.get(&shard).filter(|_| start < end);
+        held.map(|held| held.entries.range(start..end).map(|(_, place)| place.len as usize).collect())
+            .unwrap_or_default()
     }
 
     pub fn read(&self, shard: Shard, start: u64, end: u64) -> Result<Vec<Vec<u8>>, StorageError> {

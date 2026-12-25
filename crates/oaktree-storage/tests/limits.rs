@@ -1,7 +1,7 @@
 use oaktree_core::{Changeset, FileMode, FileMutation, RepoPath};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use oaktree_storage::{
-    ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError,
+    LARGEST_COMMIT, MvccCatalog, ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError,
 };
 use std::collections::BTreeMap;
 
@@ -96,5 +96,23 @@ fn a_store_made_by_another_version_is_refused_and_left_alone() -> TestResult {
     assert_eq!(std::fs::read(&mark)?, b"oak-pack-99\n");
     std::fs::write(&mark, ours)?;
     assert_eq!(SegmentCas::open(dir.path(), SegmentCasConfig::default())?.get(&kept)?.data, b"kept");
+    Ok(())
+}
+
+#[test]
+fn a_change_of_records_too_large_for_other_nodes_is_refused_whole() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let catalog = MvccCatalog::open(dir.path().join("catalog.redb"))?;
+    let put = |names: usize| {
+        catalog.transact(|tx| -> Result<(), StorageError> {
+            (0..names).try_for_each(|name| tx.put("sys.large", &format!("{name}"), &"x".repeat(1 << 20)))
+        })
+    };
+    let count = || catalog.look(|tx| Ok::<_, StorageError>(tx.list::<String>("sys.large", "", None, 999)?.len()));
+    let refused = put(LARGEST_COMMIT >> 20);
+    assert!(matches!(refused, Err(StorageError::CommitTooLarge { .. })));
+    assert_eq!(count()?, 0);
+    put((LARGEST_COMMIT >> 20) - 1)?;
+    assert_eq!(count()?, (LARGEST_COMMIT >> 20) - 1);
     Ok(())
 }

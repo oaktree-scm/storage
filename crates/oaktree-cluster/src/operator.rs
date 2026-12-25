@@ -2,7 +2,7 @@ use crate::command::{Command, NodeId};
 use crate::link::{Lane, Links};
 use crate::node::Cluster;
 use crate::replica::unavailable;
-use crate::wire::{Ask, Reply, Status};
+use crate::wire::{Ask, Reply, Status, helpings};
 use oaktree_crypto::LinkKey;
 use oaktree_storage::placement::Shard;
 use oaktree_storage::{MetaStore, RecordPage, StorageError};
@@ -78,7 +78,9 @@ impl Cluster {
                 }
             }
             for (shard, records) in parts {
-                self.submit(shard, Command::Load { records, revision }).await?;
+                for records in helpings(records) {
+                    self.submit(shard, Command::Load { records, revision }).await?;
+                }
             }
             if is_last {
                 return Ok(loaded);

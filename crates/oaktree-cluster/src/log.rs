@@ -1,5 +1,6 @@
 use crate::command::{Oak, decode, encode};
 use crate::journal::{Journal, Record, Sizes};
+use crate::wire::LARGEST_HELPING;
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::Shard;
 use openraft::alias::{EntryOf, LogIdOf, VoteOf};
@@ -20,6 +21,7 @@ const PURGED: u8 = 2;
 const WORK_AT_ONCE: usize = 1024;
 const BYTES_AT_ONCE: usize = 16 << 20;
 const KEEP_CLOSE: usize = 256;
+const BYTES_CLOSE: usize = 32 << 20;
 
 type Told = oneshot::Sender<Result<(), String>>;
 
@@ -37,18 +39,18 @@ impl Work {
 }
 
 fn size_of(records: &[Record]) -> usize {
-    records
-        .iter()
-        .map(|record| match record {
-            Record::Entry(_, _, bytes) | Record::Fact(_, _, bytes) => bytes.len(),
-            _ => 0,
-        })
-        .sum()
+    records.iter().map(Record::size).sum()
+}
+
+struct Near {
+    entry: EntryOf<Oak>,
+    size: usize,
 }
 
 #[derive(Default)]
 struct Lane {
-    close: BTreeMap<u64, EntryOf<Oak>>,
+    close: BTreeMap<u64, Near>,
+    bytes: usize,
     vote: Option<VoteOf<Oak>>,
     committed: Option<LogIdOf<Oak>>,
     purged: Option<LogIdOf<Oak>>,
@@ -63,12 +65,17 @@ struct Shared {
 
 impl Lane {
     fn let_go(&mut self, stored: u64) {
-        while self.close.len() > KEEP_CLOSE {
+        while self.close.len() > KEEP_CLOSE || self.bytes > BYTES_CLOSE {
             match self.close.first_entry() {
-                Some(oldest) if *oldest.key() <= stored => drop(oldest.remove()),
+                Some(oldest) if *oldest.key() <= stored => self.bytes -= oldest.remove().size,
                 _ => return,
             }
         }
+    }
+
+    fn keep(&mut self, close: BTreeMap<u64, Near>) {
+        self.bytes = close.values().map(|near| near.size).sum();
+        self.close = close;
     }
 }
 
@@ -148,6 +155,7 @@ impl Logs {
             .map(|entry| entry.log_id);
         let lane = Lane {
             close: BTreeMap::new(),
+            bytes: 0,
             vote: fact(VOTE).map(|raw| decode(&raw)).transpose()?,
             committed: fact(COMMITTED).map(|raw| decode(&raw)).transpose()?.flatten(),
             last: last.or(purged),
@@ -197,6 +205,19 @@ impl ShardLog {
         raw.iter().map(|raw| decode(raw)).collect()
     }
 
+    fn helping(&self, start: u64, end: u64) -> u64 {
+        let lane = self.lane();
+        let oldest = lane.close.keys().next().map_or(end, |oldest| (*oldest).min(end));
+        let stored = self.shared.journal.sizes(self.shard, start, oldest);
+        let near = lane.close.range(start.max(oldest)..end).map(|(_, near)| near.size);
+        let mut total = 0;
+        let fitting = stored.into_iter().chain(near).take_while(|size| {
+            total += size;
+            total <= LARGEST_HELPING
+        });
+        (start + (fitting.count() as u64).max(1)).min(end)
+    }
+
     async fn keep(&self, records: Vec<Record>) -> io::Result<()> {
         let (told, heard) = oneshot::channel();
         self.shared.send(Work::Keep(records, told))?;
@@ -224,7 +245,7 @@ impl RaftLogReader<Oak> for ShardLog {
         }
         let (close, oldest) = {
             let lane = self.lane();
-            let close: Vec<_> = lane.close.range(start..end).map(|(_, entry)| entry.clone()).collect();
+            let close: Vec<_> = lane.close.range(start..end).map(|(_, near)| near.entry.clone()).collect();
             (close, lane.close.keys().next().copied())
         };
         let gap_end = oldest.unwrap_or(end).min(end);
@@ -238,6 +259,14 @@ impl RaftLogReader<Oak> for ShardLog {
             .map_err(other)?;
         all.extend(close);
         Ok(all)
+    }
+
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<EntryOf<Oak>>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let end = self.helping(start, end);
+        self.try_get_log_entries(start..end).await
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<Oak>>> {
@@ -292,9 +321,13 @@ impl RaftLogStorage<Oak> for ShardLog {
         let last = entries.last().map_or(0, |entry| entry.log_id.index);
         {
             let mut lane = self.lane();
-            for entry in entries {
+            for (entry, record) in entries.into_iter().zip(&records) {
                 lane.last = Some(entry.log_id);
-                lane.close.insert(entry.log_id.index, entry);
+                let (index, size) = (entry.log_id.index, record.size());
+                lane.bytes += size;
+                if let Some(old) = lane.close.insert(index, Near { entry, size }) {
+                    lane.bytes -= old.size;
+                }
             }
         }
         self.shared.send(Work::Append(records, last, Arc::clone(&self.lane), flushed))
@@ -304,7 +337,9 @@ impl RaftLogStorage<Oak> for ShardLog {
         let from = last.map_or(0, |last| last.index + 1);
         {
             let mut lane = self.lane();
-            drop(lane.close.split_off(&from));
+            let mut close = std::mem::take(&mut lane.close);
+            drop(close.split_off(&from));
+            lane.keep(close);
             lane.last = lane.last.min(last).max(lane.purged);
         }
         self.keep(vec![Record::Truncate(self.shard, from)]).await
@@ -314,7 +349,8 @@ impl RaftLogStorage<Oak> for ShardLog {
         let raw = encode(&up_to).map_err(other)?;
         {
             let mut lane = self.lane();
-            lane.close = lane.close.split_off(&(up_to.index + 1));
+            let close = lane.close.split_off(&(up_to.index + 1));
+            lane.keep(close);
             lane.purged = lane.purged.max(Some(up_to));
             lane.last = lane.last.max(Some(up_to));
         }

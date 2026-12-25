@@ -12,7 +12,7 @@ pub mod transaction;
 mod trouble;
 
 pub use meta_store::{
-    Append, Commit, Committed, Guard, MetaStore, RecordPage, RedbStore, Snapshot, Versioned,
+    Append, Commit, Committed, Guard, LARGEST_COMMIT, MetaStore, RecordPage, RedbStore, Snapshot, Versioned,
     apply_group, open_database, counter_key, range_fingerprint, snapshot_of,
 };
 pub use mvcc_catalog::{
@@ -73,6 +73,8 @@ pub enum StorageError {
     },
     #[error("not available right now: {0}")]
     Unavailable(String),
+    #[error("this would change {size} bytes of records at once, and at most {max} can be")]
+    CommitTooLarge { size: usize, max: usize },
     #[error("another change got there first: {0}")]
     Conflict(String),
     #[error("mvcc database error: {0}")]

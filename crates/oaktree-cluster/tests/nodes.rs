@@ -849,3 +849,62 @@ async fn a_node_that_fell_far_behind_gets_a_whole_copy_even_through_trouble() ->
     assert_eq!((found, count(&net, newest).await?), (800, (700, 1300)));
     Ok(())
 }
+
+async fn put_large(net: &Net, at: usize, ids: std::ops::Range<u32>, megabytes: usize) -> Tested {
+    let catalog = net.catalog(at)?;
+    blocking(move || {
+        for id in ids {
+            let text = char::from(b'a' + (id % 26) as u8).to_string().repeat(megabytes << 20);
+            catalog.transact(|tx| tx.put("repo.large", &format!("r{id:03}/x"), &text))?;
+        }
+        Ok::<_, StorageError>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_changes_reach_every_node_over_slow_lines() -> Tested {
+    trace();
+    let mut net = Net::start(3, 1).await?;
+    net.settle().await?;
+    net.slow_down_to(3 << 20);
+    put_large(&net, 0, 0..1, 14).await?;
+    put_large(&net, 1, 1..2, 7).await?;
+    put_large(&net, 2, 2..3, 7).await?;
+    is_the_same_everywhere(&net, &[0, 1, 2]).await?;
+    net.stop(2).await;
+    put_large(&net, 0, 3..11, 3).await?;
+    let started = Instant::now();
+    net.wake(2).await?;
+    is_the_same_everywhere(&net, &[0, 1, 2]).await?;
+    assert!(started.elapsed() < Duration::from_secs(30), "it took {:?}", started.elapsed());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_is_read_whole_from_another_node_over_slow_lines() -> Tested {
+    trace();
+    let net = Net::start(4, 1).await?;
+    net.settle().await?;
+    put_large(&net, 0, 0..30, 1).await?;
+    let far = (0..4)
+        .find(|at| net.node(*at).is_ok_and(|node| node.replica(1).is_none()))
+        .ok_or("every node holds the shard")?;
+    let catalog = net.catalog(far)?;
+    net.slow_down_to(2 << 20);
+    let found = blocking(move || {
+        catalog.look(|tx| -> Result<Vec<(String, String)>, StorageError> {
+            let five: Vec<(String, String)> = tx.list("repo.large", "", None, 5)?;
+            assert_eq!(five.len(), 5);
+            tx.list("repo.large", "", None, 9999)
+        })
+    })
+    .await??;
+    assert_eq!(found.len(), 30);
+    for (at, (name, text)) in found.iter().enumerate() {
+        assert_eq!(*name, format!("r{at:03}/x"));
+        assert_eq!(text.len(), 1 << 20);
+    }
+    Ok(())
+}

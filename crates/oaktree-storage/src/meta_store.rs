@@ -15,6 +15,7 @@ pub const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records_
 const REVISION_KEY: &str = "\u{1}revision";
 const COUNTER_SPACE: &str = "\u{1}counter\0";
 const VERSION_BYTES: usize = 8;
+pub const LARGEST_COMMIT: usize = 64 << 20;
 const MAX_GROUPED_COMMITS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,16 @@ pub struct Commit {
 impl Commit {
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty() && self.appends.is_empty()
+    }
+
+    pub fn size(&self) -> usize {
+        let guards = self.guards.iter().map(|guard| match guard {
+            Guard::Record { key, .. } => key.len(),
+            Guard::Range { prefix, after, .. } => prefix.len() + after.as_ref().map_or(0, String::len),
+        });
+        let writes = self.writes.iter().map(|(key, value)| key.len() + value.as_ref().map_or(0, Vec::len));
+        let appends = self.appends.iter().map(|append| append.stream.len() + append.bytes.len());
+        guards.chain(writes).chain(appends).sum()
     }
 }
 
