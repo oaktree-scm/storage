@@ -188,9 +188,38 @@ impl IntegrityReport {
 
 #[derive(Clone, Copy)]
 struct IndexEntry {
-    segment: u32,
     offset: u64,
-    header: FrameHeader,
+    segment: u32,
+    raw_len: u32,
+    stored_len: u32,
+    payload_crc: u32,
+    kind: ObjectKind,
+    compressed: bool,
+}
+
+impl IndexEntry {
+    fn new(segment: u32, offset: u64, header: &FrameHeader) -> Self {
+        Self {
+            offset,
+            segment,
+            raw_len: header.raw_len,
+            stored_len: header.stored_len,
+            payload_crc: header.payload_crc,
+            kind: header.kind,
+            compressed: header.compressed,
+        }
+    }
+
+    fn header(&self, id: &ObjectId) -> FrameHeader {
+        FrameHeader {
+            id: *id,
+            kind: self.kind,
+            compressed: self.compressed,
+            raw_len: self.raw_len,
+            stored_len: self.stored_len,
+            payload_crc: self.payload_crc,
+        }
+    }
 }
 
 #[repr(align(64))]
@@ -404,7 +433,7 @@ impl SegmentCas {
         let mut found = Vec::new();
         for shard in &self.shards {
             let entries = shard.entries.read().unwrap_or_else(|e| e.into_inner());
-            let own = entries.iter().filter(|(_, entry)| entry.header.kind == kind);
+            let own = entries.iter().filter(|(_, entry)| entry.kind == kind);
             found.extend(own.map(|(id, _)| *id));
         }
         found
@@ -493,7 +522,7 @@ impl SegmentCas {
 
     fn read_payload(&self, id: &ObjectId) -> Result<(FrameHeader, Vec<u8>), StorageError> {
         let (entry, pack) = self.find(id)?;
-        let expected = entry.header;
+        let expected = entry.header(id);
         if expected.raw_len as usize > self.config.max_object_bytes
             || expected.stored_len as usize > self.config.max_object_bytes + 4096
         {
@@ -902,14 +931,7 @@ impl SegmentCas {
             };
             buf.extend_from_slice(&encode_frame_header(&header));
             buf.extend_from_slice(payload);
-            added.push((
-                *id,
-                IndexEntry {
-                    segment,
-                    offset,
-                    header,
-                },
-            ));
+            added.push((*id, IndexEntry::new(segment, offset, &header)));
             offset += header.frame_len();
         }
         if added.is_empty() {
@@ -982,11 +1004,12 @@ impl SegmentCas {
 
     fn publish(&self, writer: &mut WriteState, ready: &[(ObjectId, IndexEntry)]) {
         let mut buf = Vec::with_capacity(ready.len() * INDEX_RECORD_BYTES);
-        for (_, entry) in ready.iter().filter(|(_, e)| e.segment == writer.active) {
+        for (id, entry) in ready.iter().filter(|(_, e)| e.segment == writer.active) {
+            let header = entry.header(id);
             buf.extend_from_slice(&encode_index_record(&IndexRecord {
                 offset: entry.offset,
-                len: entry.header.frame_len(),
-                slot: IndexSlot::Object(entry.header),
+                len: header.frame_len(),
+                slot: IndexSlot::Object(header),
             }));
         }
         let index_len = writer.segment.index_len;
@@ -1031,7 +1054,7 @@ impl SegmentCas {
         for shard in &self.shards {
             let entries = shard.entries.read().unwrap_or_else(|e| e.into_inner());
             all.extend(
-                entries.iter().map(|(id, own)| (*id, own.segment, own.header.frame_len())),
+                entries.iter().map(|(id, own)| (*id, own.segment, own.header(id).frame_len())),
             );
         }
         all
@@ -1339,14 +1362,7 @@ fn open_segment(
         match rec.slot {
             IndexSlot::Object(header) => {
                 recovery.objects_reindexed += usize::from(position >= trusted);
-                register(
-                    &header.id,
-                    IndexEntry {
-                        segment: number,
-                        offset: rec.offset,
-                        header,
-                    },
-                );
+                register(&header.id, IndexEntry::new(number, rec.offset, &header));
             }
             IndexSlot::Damage => recovery.damaged_ranges.push(DamagedRange {
                 segment: number,
