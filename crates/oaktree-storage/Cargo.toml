@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 crc32fast = { workspace = true }
-hex = { workspace = true }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 rayon = { workspace = true }

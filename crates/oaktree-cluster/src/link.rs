@@ -3,16 +3,14 @@ use crate::wire::{Ask, ImageFrame, LARGEST_MESSAGE, Member, Reply};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::unfold;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::combinators::BoxBody;
 use hyper::body::{Body, Frame, Incoming};
-use hyper::client::conn::http2::{self, SendRequest};
+use hyper::client::conn::http2::{SendRequest, self};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use oaktree_client::first_to_answer;
-use oaktree_crypto::{
-    LinkEnd, LinkKey, constant_time_eq, link_client_config, link_server_config,
-};
+use oaktree_crypto::{LinkEnd, LinkKey, constant_time_eq, link_client_config, link_server_config};
+use oaktree_dial::first_to_answer;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
@@ -24,8 +22,8 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::rustls::pki_types::ServerName;
 
 const TIME_TO_CONNECT: Duration = Duration::from_secs(3);
 const TIME_FOR_IMAGE: Duration = Duration::from_secs(3600);
