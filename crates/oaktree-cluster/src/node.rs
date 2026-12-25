@@ -192,12 +192,14 @@ impl Cluster {
             tasks: Mutex::default(),
             config,
         });
-        for shard in shards.all() {
-            if is_first || shard == SHARED || shard_file(&cluster.config.dir, shard).exists() {
-                let replica = cluster.hold(shard).await?;
-                if is_first {
-                    replica.begin_alone(&cluster.own.address).await?;
-                }
+        let is_here = |shard: &Shard| {
+            is_first || *shard == SHARED || shard_file(&cluster.config.dir, *shard).exists()
+        };
+        let opening = shards.all().filter(is_here).map(|shard| cluster.hold(shard));
+        for opened in join_all(opening).await {
+            let replica = opened?;
+            if is_first {
+                replica.begin_alone(&cluster.own.address).await?;
             }
         }
         let answerer = Arc::clone(&cluster);
