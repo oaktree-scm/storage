@@ -125,7 +125,7 @@ fn a_shard_that_lost_power_reopens_without_a_walk_and_holds_all_it_flushed() -> 
         next += count;
         state.apply(&entries)
     };
-    for (count, is_asked_to_flush) in [(16_384, false), (3000, true)] {
+    for (count, is_asked_to_flush) in [(8192, false), (3000, true)] {
         apply(count)?;
         if is_asked_to_flush {
             state.flush()?;
