@@ -15,8 +15,8 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-oaktree-dial = { path = "../oaktree-dial" }
-oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-dial = { workspace = true }
+oaktree-crypto = { workspace = true }
 oaktree-storage = { path = "../oaktree-storage" }
 openraft = { workspace = true }
 postcard = { workspace = true }
@@ -27,6 +27,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
+
+[build-dependencies]
+oaktree-guard = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

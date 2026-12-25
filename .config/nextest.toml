@@ -1,0 +1,6 @@
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = "test(a_lost_leader_is_replaced_quickly)"
+threads-required = "num-test-threads"

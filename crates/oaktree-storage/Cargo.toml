@@ -9,8 +9,8 @@ workspace = true
 
 [dependencies]
 crc32fast = { workspace = true }
-oaktree-core = { path = "../oaktree-core" }
-oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-core = { workspace = true }
+oaktree-crypto = { workspace = true }
 rayon = { workspace = true }
 redb = { workspace = true }
 rustix = { workspace = true }
