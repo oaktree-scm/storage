@@ -106,6 +106,11 @@ fn collides(own: &Commit, held: &Commit) -> bool {
         || held.writes.keys().any(|key| writes_key(own, key))
 }
 
+fn stops_everything(part: &Commit) -> bool {
+    part.is_empty()
+        && part.guards.iter().any(|guard| matches!(guard, Guard::Range { prefix, .. } if prefix.is_empty()))
+}
+
 struct Work<'a> {
     transaction: &'a WriteTransaction,
     held: &'a mut BTreeMap<TxId, Held>,
@@ -214,11 +219,16 @@ impl Work<'_> {
                 }
             }
             Command::Prepare { id, decider, part, at_ns } => {
-                if self.held.contains_key(id) || self.remembered(*id)?.is_some() {
+                let (is_held, waits_in_line) = (self.held.contains_key(id), stops_everything(part));
+                if (is_held && !waits_in_line) || self.remembered(*id)?.is_some() {
                     return Ok(Answer::Done);
                 }
-                if self.blocked(*id, part, None) {
-                    return Ok(Answer::Conflict(IN_PROGRESS.to_string()));
+                let answer = match self.blocked(*id, part, None) {
+                    true => Answer::Conflict(IN_PROGRESS.to_string()),
+                    false => Answer::Done,
+                };
+                if is_held || (answer != Answer::Done && !waits_in_line) {
+                    return Ok(answer);
                 }
                 let records = self.transaction.open_table(RECORDS).map_err(database_error)?;
                 match check_guards(&records, &part.guards) {
@@ -233,7 +243,7 @@ impl Work<'_> {
                 let mut table = self.transaction.open_table(HELD).map_err(database_error)?;
                 table.insert(*id, encode(&held)?.as_slice()).map_err(database_error)?;
                 self.held.insert(*id, held);
-                Ok(Answer::Done)
+                Ok(answer)
             }
             Command::Decide { id, part, others, at_ns, seen } => {
                 if let Some(decision) = self.decision(*id)? {

@@ -555,7 +555,7 @@ async fn a_consistent_snapshot_never_shows_half_a_change() -> Tested {
                     (0..5).try_for_each(|owner| {
                         tx.put("repo.same", &format!("r{owner}/w{writer}"), &count)
                     })
-                })?;
+                }).inspect_err(|error| eprintln!("writer {writer} gave up on change {count}: {error}"))?;
             }
             Ok(count)
         }));
@@ -565,7 +565,9 @@ async fn a_consistent_snapshot_never_shows_half_a_change() -> Tested {
         let catalog = net.catalog(round % 3)?;
         let (taken, seen) = blocking(move || -> Result<_, StorageError> {
             let began = Instant::now();
-            let view = catalog.consistent_snapshot()?;
+            let view = catalog.consistent_snapshot().inspect_err(|error| {
+                eprintln!("round {round}: no snapshot after {:?}: {error}", began.elapsed());
+            })?;
             let taken = began.elapsed();
             let mut seen: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
             for part in 0..view.parts() {
