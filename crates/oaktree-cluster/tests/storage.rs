@@ -167,12 +167,13 @@ fn whoever_asks_a_shard_to_hold_still_is_next_in_line() -> Result<(), Box<dyn Er
     };
     let prepare = |id: u128, part: &Commit| Command::Prepare { id, decider: 0, part: part.clone(), at_ns: 1 };
     let commit = |id: u128| Command::Commit { id, commit: write("d"), seen: None };
-    let wait = Answer::Conflict("a change in progress".to_string());
+    let waits_for = |key: &str| Answer::Conflict(key.to_string());
+    let wait = waits_for("a change in progress");
     assert_eq!(run(prepare(1, &write("a")))?, Answer::Done);
     assert_eq!(run(prepare(2, &write("b")))?, Answer::Done);
     assert_eq!(run(prepare(9, &everything))?, wait);
-    assert_eq!(run(prepare(3, &write("c")))?, wait, "a newcomer got in first");
-    assert_eq!(run(commit(4))?, wait, "a newcomer got in first");
+    assert_eq!(run(prepare(3, &write("c")))?, waits_for("c"), "a newcomer got in first");
+    assert_eq!(run(commit(4))?, waits_for("d"), "a newcomer got in first");
     assert!(matches!(run(Command::Finish { id: 1, go: true })?, Answer::Committed(_)));
     assert_eq!(run(prepare(9, &everything))?, wait, "one change is still in progress");
     assert_eq!(run(Command::Finish { id: 2, go: false })?, Answer::Done);
@@ -180,7 +181,7 @@ fn whoever_asks_a_shard_to_hold_still_is_next_in_line() -> Result<(), Box<dyn Er
     let seen = state.view()?.scan("", None, usize::MAX)?;
     let keys: Vec<_> = seen.iter().map(|(key, _)| key.as_str()).filter(|key| !key.starts_with('\u{1}')).collect();
     assert_eq!(keys, ["a"]);
-    assert_eq!(run(commit(5))?, wait);
+    assert_eq!(run(commit(5))?, waits_for("d"));
     assert_eq!(run(Command::Finish { id: 9, go: false })?, Answer::Done);
     assert!(matches!(run(commit(6))?, Answer::Committed(_)));
     assert_eq!(run(prepare(3, &write("c")))?, Answer::Done);

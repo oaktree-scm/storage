@@ -1,5 +1,6 @@
 use crate::command::Oak;
 use crate::state::{Image, ShardState};
+use crate::threads::apart;
 use futures_util::{Stream, StreamExt};
 use oaktree_storage::StorageError;
 use openraft::OptionalSend;
@@ -19,10 +20,7 @@ impl Machine {
         work: impl FnOnce(&ShardState) -> Result<T, StorageError> + Send + 'static,
     ) -> io::Result<T> {
         let state = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || work(&state))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)
+        apart(move || work(&state)).await.flatten().map_err(io::Error::other)
     }
 
     async fn image(&self) -> io::Result<Option<SnapshotOf<Oak, Image>>> {
@@ -35,8 +33,11 @@ impl RaftSnapshotBuilder<Oak> for Machine {
     type SnapshotData = Image;
 
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Oak, Image>> {
-        self.work(ShardState::flush).await?;
-        self.image().await?.ok_or_else(|| io::Error::other("nothing has been applied yet"))
+        let (meta, snapshot) = self
+            .work(ShardState::lasting_image)
+            .await?
+            .ok_or_else(|| io::Error::other("nothing has been applied yet"))?;
+        Ok(Snapshot { meta, snapshot })
     }
 }
 

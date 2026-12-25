@@ -3,6 +3,7 @@ use crate::link::Lane;
 use crate::node::Cluster;
 use crate::placement::Layout;
 use crate::replica::unavailable;
+use crate::threads::apart;
 use crate::wire::{Ask, Member, Reply};
 use futures_util::future::join_all;
 use oaktree_crypto::ObjectId;
@@ -368,7 +369,7 @@ impl PeerBlobs {
             return Ok(());
         };
         let own = Arc::clone(&cas);
-        let ids = tokio::task::spawn_blocking(move || own.ids()).await.map_err(unavailable)?;
+        let ids = apart(move || own.ids()).await?;
         let copies = self.cluster.copies();
         let load = |ids: &[ObjectId]| -> Result<Vec<RawCasWireFrame>, StorageError> {
             let mut frames = Vec::with_capacity(ids.len());

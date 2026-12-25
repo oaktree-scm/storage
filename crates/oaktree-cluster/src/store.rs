@@ -1,6 +1,7 @@
 use crate::command::{Answer, Command, TxId};
 use crate::node::{Cluster, caught_up};
 use crate::replica::unavailable;
+use crate::threads::apart;
 use crate::views::ClusterView;
 use crate::wire::{Ask, Reply};
 use futures_util::future::join_all;
@@ -80,9 +81,7 @@ impl Cluster {
         if let Some(held) = self.replica(shard).filter(|held| held.is_staying())
             && let Some(held) = caught_up(held, Instant::now()).await
         {
-            return tokio::task::spawn_blocking(move || held.state.view()?.check(&guards))
-                .await
-                .map_err(unavailable)?;
+            return apart(move || held.state.view()?.check(&guards)).await.flatten();
         }
         match self.ask_shard(shard, Ask::Check(shard, guards)).await?.1 {
             Reply::Done => Ok(()),
@@ -108,9 +107,7 @@ impl Cluster {
 
     async fn applied(self: &Arc<Self>, shard: Shard) -> Result<u64, StorageError> {
         match self.replica(shard) {
-            Some(held) => tokio::task::spawn_blocking(move || held.state.applied_index())
-                .await
-                .map_err(unavailable),
+            Some(held) => apart(move || held.state.applied_index()).await,
             None => match self.ask_shard(shard, Ask::Applied(shard)).await?.1 {
                 Reply::Barrier(index) => Ok(index),
                 other => Err(unavailable(format!("unexpected answer: {other:?}"))),

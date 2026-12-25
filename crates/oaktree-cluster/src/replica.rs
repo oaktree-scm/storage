@@ -5,6 +5,7 @@ use crate::machine::Machine;
 use crate::peers::Peers;
 use crate::state::ShardState;
 use crate::turns::Turns;
+use crate::threads::apart;
 use crate::wire::{Ask, Member, Reply, Shape};
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::{SHARED, Shard};
@@ -76,9 +77,7 @@ impl Replica {
         logs: &Logs,
         links: Arc<Links>,
     ) -> Result<Arc<Self>, StorageError> {
-        let state = tokio::task::spawn_blocking(move || ShardState::open(path))
-            .await
-            .map_err(unavailable)??;
+        let state = apart(move || ShardState::open(path)).await??;
         let state = Arc::new(state);
         let peers = Peers {
             links: Arc::clone(&links),

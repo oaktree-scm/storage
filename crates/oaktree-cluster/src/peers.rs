@@ -1,6 +1,7 @@
 use crate::command::{NodeId, Oak};
 use crate::link::{Lane, Links};
 use crate::state::{Image, send_image};
+use crate::threads::start_apart;
 use crate::wire::{Ask, ImageFrame, Member, Reply};
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::Shard;
@@ -159,14 +160,15 @@ impl RaftNetworkV2<Oak> for Peer {
         let (out, frames) = mpsc::channel(PARTS_WAITING);
         let start = ImageFrame::Start(self.shard, vote, snapshot.meta);
         let image = snapshot.snapshot;
-        tokio::task::spawn_blocking(move || {
+        start_apart(move || {
             if out.blocking_send(Ok(start)).is_err() {
                 return;
             }
             if let Err(error) = read_image(image, &out) {
                 drop(out.blocking_send(Err(error.to_string())));
             }
-        });
+        })
+        .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
         let mut trip = self.set_out();
         let to = trip.to.clone();
         let sent = self.links.send_image(&to, frames);

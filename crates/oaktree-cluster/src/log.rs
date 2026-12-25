@@ -1,5 +1,6 @@
 use crate::command::{Oak, decode, encode};
 use crate::journal::{Journal, Record, Sizes};
+use crate::threads::apart;
 use crate::wire::LARGEST_HELPING;
 use oaktree_storage::StorageError;
 use oaktree_storage::placement::Shard;
@@ -264,10 +265,7 @@ impl RaftLogReader<Oak> for ShardLog {
             return Ok(close);
         }
         let own = self.clone();
-        let mut all = tokio::task::spawn_blocking(move || own.stored(start, gap_end))
-            .await
-            .map_err(other)?
-            .map_err(other)?;
+        let mut all = apart(move || own.stored(start, gap_end)).await.flatten().map_err(other)?;
         all.extend(close);
         Ok(all)
     }

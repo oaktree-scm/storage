@@ -6,6 +6,7 @@ use crate::placement::Layout;
 use crate::replica::{Replica, unavailable};
 use crate::state::{Image, ImageBuilder, Incoming};
 use crate::store::now_ns;
+use crate::threads::{apart, start_apart};
 use crate::views::Lent;
 use crate::wire::{Ask, Founded, HeldShard, ImageFrame, LARGEST_HELPING, Member, Reply, Status, size_of};
 use oaktree_crypto::LinkKey;
@@ -659,7 +660,7 @@ impl Cluster {
                 tracing::warn!(shard = replica.shard, %error, "a shard did not stop cleanly");
             }
             let state = Arc::clone(&replica.state);
-            drop(tokio::task::spawn_blocking(move || state.flush()).await);
+            drop(apart(move || state.flush()).await);
         }
         self.replicas.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.blobs.write().unwrap_or_else(|e| e.into_inner()).take();
@@ -668,7 +669,7 @@ impl Cluster {
     async fn handle(self: Arc<Self>, ask: Ask) -> Result<Reply, StorageError> {
         let missing = || Ok(Reply::Elsewhere(None));
         let blocking = |work: Box<dyn FnOnce() -> Result<Reply, StorageError> + Send>| async move {
-            tokio::task::spawn_blocking(work).await.map_err(unavailable)?
+            apart(work).await.flatten()
         };
         match ask {
             Ask::Append(shard, request) => match self.replica(shard) {
@@ -830,7 +831,7 @@ impl Cluster {
         };
         let place = replica.state.incoming()?;
         let (parts, mut inbox) = mpsc::channel(4);
-        let builder = tokio::task::spawn_blocking(move || -> Result<Incoming, StorageError> {
+        let builder = start_apart(move || -> Result<Incoming, StorageError> {
             let mut builder = ImageBuilder::new(place)?;
             while let Some(part) = inbox.blocking_recv() {
                 match part {
@@ -840,7 +841,7 @@ impl Cluster {
                 }
             }
             Err(unavailable("the image ended early"))
-        });
+        })?;
         let mut whole = false;
         while !whole {
             let frame = image.next().await.map_err(unavailable)?;

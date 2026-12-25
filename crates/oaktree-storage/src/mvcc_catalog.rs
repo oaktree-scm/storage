@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -26,6 +26,8 @@ const QUEUES: usize = 64;
 const SHORTEST_PAUSE: Duration = Duration::from_micros(500);
 const LONGEST_PAUSE: Duration = Duration::from_millis(8);
 const PATIENCE: Duration = Duration::from_secs(10);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const MOST_WAITING: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DerivedSlot {
@@ -89,24 +91,69 @@ pub struct RefCasRequest<'a> {
     pub reason: &'a str,
 }
 
+#[derive(Default)]
+struct Queue {
+    held: Mutex<Line>,
+    free: Condvar,
+}
+
+#[derive(Default)]
+struct Line {
+    is_taken: bool,
+    waiting: usize,
+}
+
+impl Queue {
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn turn(&self) -> Option<Turn<'_>> {
+        let mut line = self.line();
+        if line.waiting >= MOST_WAITING {
+            return None;
+        }
+        line.waiting += 1;
+        let (mut line, _) = self
+            .free
+            .wait_timeout_while(line, LONGEST_WAIT, |line| line.is_taken)
+            .unwrap_or_else(|e| e.into_inner());
+        line.waiting -= 1;
+        if line.is_taken {
+            return None;
+        }
+        line.is_taken = true;
+        Some(Turn(self))
+    }
+}
+
+struct Turn<'a>(&'a Queue);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.line().is_taken = false;
+        self.0.free.notify_one();
+    }
+}
+
 struct Turns {
-    queues: [Mutex<()>; QUEUES],
+    queues: [Queue; QUEUES],
     hasher: RandomState,
 }
 
 impl Default for Turns {
     fn default() -> Self {
         Self {
-            queues: std::array::from_fn(|_| Mutex::default()),
+            queues: std::array::from_fn(|_| Queue::default()),
             hasher: RandomState::default(),
         }
     }
 }
 
 impl Turns {
-    fn wait_for(&self, subject: &str) -> MutexGuard<'_, ()> {
+    fn wait_for(&self, subject: &str) -> Option<Turn<'_>> {
         let place = self.hasher.hash_one(subject) as usize % QUEUES;
-        self.queues[place].lock().unwrap_or_else(|e| e.into_inner())
+        self.queues[place].turn()
     }
 }
 
@@ -271,7 +318,10 @@ impl MvccCatalog {
         let mut pause = Pause::new();
         for attempt in 0.. {
             if attempt == ATTEMPTS_BEFORE_QUEUEING && takes_turns {
-                turn = Some(self.turns.wait_for(&last));
+                turn = self.turns.wait_for(&last);
+                if turn.is_none() {
+                    break;
+                }
                 pause = Pause::new();
             } else if attempt >= ATTEMPTS_BEFORE_QUEUEING && !pause.take() {
                 break;

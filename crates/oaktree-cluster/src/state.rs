@@ -93,18 +93,27 @@ fn writes_under(part: &Commit, prefix: &str) -> bool {
         })
 }
 
-fn touches(writer: &Commit, guards: &[Guard]) -> bool {
-    guards.iter().any(|guard| match guard {
-        Guard::Record { key, .. } => writes_key(writer, key),
-        Guard::Range { prefix, .. } => writes_under(writer, prefix),
+fn touched<'a>(writer: &Commit, guards: &'a [Guard]) -> Option<&'a str> {
+    guards.iter().find_map(|guard| match guard {
+        Guard::Record { key, .. } => writes_key(writer, key).then_some(key.as_str()),
+        Guard::Range { prefix, .. } => writes_under(writer, prefix).then_some(prefix.as_str()),
     })
 }
 
-fn collides(own: &Commit, held: &Commit) -> bool {
-    touches(own, &held.guards)
-        || touches(held, &own.guards)
-        || own.writes.keys().any(|key| writes_key(held, key))
-        || held.writes.keys().any(|key| writes_key(own, key))
+fn clash<'a>(own: &'a Commit, held: &'a Commit) -> Option<&'a str> {
+    let written = |by: &'a Commit, other: &Commit| {
+        by.writes.keys().find(|key| writes_key(other, key)).map(String::as_str)
+    };
+    touched(own, &held.guards)
+        .or_else(|| touched(held, &own.guards))
+        .or_else(|| written(own, held))
+        .or_else(|| written(held, own))
+}
+
+fn in_progress(subject: &str, own: &Commit) -> String {
+    let own = || own.writes.keys().next().map(String::as_str);
+    let named = Some(subject).filter(|subject| !subject.is_empty()).or_else(own);
+    named.map_or_else(|| IN_PROGRESS.to_string(), |key| key.replace('\0', "/"))
 }
 
 fn stops_everything(part: &Commit) -> bool {
@@ -120,19 +129,23 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    fn blocked(&self, own: TxId, part: &Commit, seen: Option<u64>) -> bool {
-        self.held.iter().any(|(id, held)| *id != own && collides(part, &held.part))
-            || seen.is_some_and(|seen| self.is_fenced(part, seen))
+    fn blocked(&self, own: TxId, part: &Commit, seen: Option<u64>) -> Option<String> {
+        let mut others = self.held.iter().filter(|(id, _)| **id != own);
+        others
+            .find_map(|(_, held)| clash(part, &held.part))
+            .or_else(|| self.fenced(part, seen?))
+            .map(|subject| in_progress(subject, part))
     }
 
-    fn is_fenced(&self, part: &Commit, seen: u64) -> bool {
+    fn fenced<'a>(&'a self, part: &Commit, seen: u64) -> Option<&'a str> {
         let is_forgotten = self.fences.len() >= MOST_FENCES
             && self.fences.first_key_value().is_some_and(|(oldest, _)| seen < *oldest);
-        is_forgotten
-            || self
-                .fences
-                .range(seen.saturating_add(1)..)
-                .any(|(_, guards)| touches(part, guards))
+        if is_forgotten {
+            return Some("");
+        }
+        self.fences
+            .range(seen.saturating_add(1)..)
+            .find_map(|(_, guards)| touched(part, guards))
     }
 
     fn fence(&mut self, guards: Vec<Guard>) -> Result<(), StorageError> {
@@ -208,8 +221,8 @@ impl Work<'_> {
                 if let Some(done) = self.remembered(*id)? {
                     return Ok(Answer::Committed(done));
                 }
-                if self.blocked(*id, commit, *seen) {
-                    return Ok(Answer::Conflict(IN_PROGRESS.to_string()));
+                if let Some(subject) = self.blocked(*id, commit, *seen) {
+                    return Ok(Answer::Conflict(subject));
                 }
                 match self.write(commit)? {
                     Ok(committed) => {
@@ -224,10 +237,7 @@ impl Work<'_> {
                 if (is_held && !waits_in_line) || self.remembered(*id)?.is_some() {
                     return Ok(Answer::Done);
                 }
-                let answer = match self.blocked(*id, part, None) {
-                    true => Answer::Conflict(IN_PROGRESS.to_string()),
-                    false => Answer::Done,
-                };
+                let answer = self.blocked(*id, part, None).map_or(Answer::Done, Answer::Conflict);
                 if is_held || (answer != Answer::Done && !waits_in_line) {
                     return Ok(answer);
                 }
@@ -251,8 +261,10 @@ impl Work<'_> {
                     return Ok(Answer::Decided(decision.committed));
                 }
                 let expired = self.decision(EXPIRED)?.map_or(i64::MIN, |last| last.at_ns);
-                let outcome = if *at_ns <= expired || self.blocked(*id, part, *seen) {
+                let outcome = if *at_ns <= expired {
                     Err(IN_PROGRESS.to_string())
+                } else if let Some(subject) = self.blocked(*id, part, *seen) {
+                    Err(subject)
                 } else {
                     self.write(part)?
                 };
@@ -446,14 +458,14 @@ impl View {
 
     pub fn read(&self, key: &str) -> Result<Option<Versioned>, StorageError> {
         if self.held.values().any(|held| writes_key(&held.part, key)) {
-            return Err(StorageError::Conflict(IN_PROGRESS.to_string()));
+            return Err(StorageError::Conflict(key.replace('\0', "/")));
         }
         read_record(&self.records, key)
     }
 
     pub fn check(&self, guards: &[Guard]) -> Result<(), StorageError> {
-        if self.held.values().any(|held| touches(&held.part, guards)) {
-            return Err(StorageError::Conflict(IN_PROGRESS.to_string()));
+        if let Some(subject) = self.held.values().find_map(|held| touched(&held.part, guards)) {
+            return Err(StorageError::Conflict(in_progress(subject, &Commit::default())));
         }
         check_guards(&self.records, guards)
     }
@@ -465,7 +477,7 @@ impl View {
         limit: usize,
     ) -> Result<RecordPage, StorageError> {
         if self.held.values().any(|held| writes_under(&held.part, prefix)) {
-            return Err(StorageError::Conflict(IN_PROGRESS.to_string()));
+            return Err(StorageError::Conflict(in_progress(prefix, &Commit::default())));
         }
         scan_records(&self.records, prefix, after, limit)
     }
@@ -604,7 +616,16 @@ impl ShardState {
     }
 
     pub fn flush(&self) -> Result<(), StorageError> {
+        self.save(&mut self.writer.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn lasting_image(&self) -> Result<Option<(SnapshotMetaOf<Oak>, Image)>, StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.save(&mut writer)?;
+        self.image()
+    }
+
+    fn save(&self, writer: &mut Writer) -> Result<(), StorageError> {
         let transaction = begin_lasting(&self.database())?;
         {
             let mut raft = transaction.open_table(RAFT).map_err(database_error)?;

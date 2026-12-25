@@ -968,3 +968,38 @@ async fn a_long_list_is_read_whole_from_another_node_over_slow_lines() -> Tested
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_people_can_wait_than_there_are_threads() -> Tested {
+    const PEOPLE: usize = 700;
+    trace();
+    let net = Net::start(1, 1).await?;
+    net.settle().await?;
+    let catalog = net.catalog(0)?;
+    for (space, is_shared) in [("own", false), ("one", true)] {
+        let began = Instant::now();
+        let all: Vec<_> = (0..PEOPLE)
+            .map(|person| {
+                let catalog = Arc::clone(&catalog);
+                let key = if is_shared { "shared".to_string() } else { person.to_string() };
+                tokio::task::spawn_blocking(move || {
+                    catalog.transact(|tx| -> Result<(), StorageError> {
+                        let count: u32 = tx.get(space, &key)?.unwrap_or_default();
+                        tx.put(space, &key, &(count + 1))
+                    })
+                })
+            })
+            .collect();
+        let mut done = 0;
+        for one in all {
+            one.await??;
+            done += 1;
+        }
+        eprintln!("{done} of {PEOPLE} in {:?}", began.elapsed());
+        let look = Arc::clone(&catalog);
+        let kept = blocking(move || look.look(|tx| tx.get::<u32>(space, "shared"))).await??;
+        assert_eq!(kept, is_shared.then_some(done));
+        assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
+    }
+    Ok(())
+}

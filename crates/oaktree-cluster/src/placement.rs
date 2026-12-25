@@ -4,6 +4,7 @@ use crate::replica::unavailable;
 use crate::spread::spread;
 use crate::state::View;
 use crate::store::{ClusterStore, now_ns};
+use crate::threads::apart;
 use crate::wire::{Ask, Member, Reply, Shape};
 use futures_util::{StreamExt, stream};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
@@ -334,14 +335,13 @@ impl Cluster {
     ) -> Result<(), StorageError> {
         let state = Arc::clone(&replica.state);
         let now = now_ns();
-        let (held, decided) = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+        let (held, decided) = apart(move || -> Result<_, StorageError> {
             Ok((
                 state.unfinished(now - LEFT_BEHIND_NS)?,
                 state.old_decisions(now - DECISION_KEPT_NS)?,
             ))
         })
-        .await
-        .map_err(unavailable)??;
+        .await??;
         for (id, decider) in held {
             let go = self.settle(id, decider).await?;
             self.submit(replica.shard, Command::Finish { id, go }).await?;
