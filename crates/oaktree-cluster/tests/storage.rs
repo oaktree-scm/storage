@@ -125,7 +125,7 @@ fn a_shard_that_lost_power_reopens_without_a_walk_and_holds_all_it_flushed() -> 
         next += count;
         state.apply(&entries)
     };
-    for (count, is_asked_to_flush) in [(8192, false), (3000, true)] {
+    for (count, is_asked_to_flush) in [(16_384, false), (3000, true)] {
         apply(count)?;
         if is_asked_to_flush {
             state.flush()?;
@@ -184,5 +184,35 @@ fn whoever_asks_a_shard_to_hold_still_is_next_in_line() -> Result<(), Box<dyn Er
     assert_eq!(run(Command::Finish { id: 9, go: false })?, Answer::Done);
     assert!(matches!(run(commit(6))?, Answer::Committed(_)));
     assert_eq!(run(prepare(3, &write("c")))?, Answer::Done);
+    Ok(())
+}
+
+#[test]
+fn after_a_save_a_shard_saves_until_everyone_who_was_reading_is_done() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("3.redb");
+    let state = ShardState::open(path.clone())?;
+    let mut next = 1;
+    let mut apply = || -> Result<_, Failure> {
+        state.apply(&[large(next, 100)])?;
+        next += 1;
+        Ok((state.applied_index(), state.view()?.scan("", None, usize::MAX)?))
+    };
+    let kept = |name: &str| -> Result<_, Box<dyn Error>> {
+        let reopened = ShardState::open(copy_while_open(&path, name)?)?;
+        Ok((reopened.applied_index(), reopened.view()?.scan("", None, usize::MAX)?))
+    };
+    apply()?;
+    let reader = state.view()?;
+    let before = reader.scan("", None, usize::MAX)?;
+    state.flush()?;
+    let while_reading = apply()?;
+    assert!(kept("reading.redb")? == while_reading, "it stopped saving too early");
+    assert!(reader.scan("", None, usize::MAX)? == before, "a reader saw a newer change");
+    drop(reader);
+    let settled = apply()?;
+    assert!(kept("settled.redb")? == settled, "it did not save once the reader was done");
+    apply()?;
+    assert!(kept("later.redb")? == settled, "it still saves every change");
     Ok(())
 }

@@ -16,7 +16,7 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -35,8 +35,9 @@ const REMEMBER: u64 = 50_000;
 const MOST_FENCES: usize = 512;
 const EXPIRED: TxId = 0;
 const IN_PROGRESS: &str = "a change in progress";
-const FLUSH_AFTER_ENTRIES: u64 = 8192;
-const FLUSH_AFTER: Duration = Duration::from_secs(30);
+const FLUSH_AFTER_ENTRIES: u64 = 16_384;
+const FLUSH_AFTER: Duration = Duration::from_secs(120);
+const SETTLE_WITHIN: Duration = Duration::from_secs(2);
 const CACHE_BYTES: usize = 128 << 20;
 const IMAGE_PART: usize = 512 * 1024;
 
@@ -65,7 +66,7 @@ pub enum ImagePart {
 }
 
 pub enum Image {
-    Live(ReadTransaction),
+    Live(Reading),
     Stored(Incoming),
 }
 
@@ -324,7 +325,35 @@ impl Work<'_> {
     }
 }
 
+pub struct Reading {
+    transaction: ReadTransaction,
+    _since: Arc<()>,
+}
+
+impl Deref for Reading {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        &self.transaction
+    }
+}
+
+#[derive(Default)]
+struct Readers(Mutex<Arc<()>>);
+
+impl Readers {
+    fn enter(&self) -> Arc<()> {
+        Arc::clone(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn so_far(&self) -> Option<Arc<()>> {
+        let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Some(std::mem::take(&mut *current)).filter(|earlier| Arc::strong_count(earlier) > 1)
+    }
+}
+
 struct Writer {
+    earlier_readers: Option<Arc<()>>,
     held: BTreeMap<TxId, Held>,
     fences: BTreeMap<u64, Vec<Guard>>,
     applied: u64,
@@ -336,6 +365,7 @@ pub struct ShardState {
     path: PathBuf,
     database: RwLock<Arc<Database>>,
     writer: Mutex<Writer>,
+    readers: Readers,
     revision: watch::Sender<u64>,
     trouble: Trouble,
 }
@@ -370,6 +400,7 @@ impl Writer {
     fn read(transaction: &ReadTransaction) -> Result<Self, StorageError> {
         let now = Instant::now();
         Ok(Self {
+            earlier_readers: None,
             held: read_all(transaction, HELD)?,
             fences: read_all(transaction, FENCES)?,
             applied: read_applied(transaction)?.0.map_or(0, |id| id.index),
@@ -405,6 +436,7 @@ fn open(path: &Path, trouble: &Trouble) -> Result<Database, StorageError> {
 pub struct View {
     records: redb::ReadOnlyTable<&'static str, &'static [u8]>,
     held: BTreeMap<TxId, Held>,
+    _since: Arc<()>,
 }
 
 impl View {
@@ -451,6 +483,7 @@ impl ShardState {
             path,
             database: RwLock::new(Arc::new(database)),
             writer: Mutex::new(writer),
+            readers: Readers::default(),
             revision: watch::channel(revision).0,
             trouble,
         })
@@ -460,8 +493,13 @@ impl ShardState {
         Arc::clone(&self.database.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn begin_read(&self) -> Result<ReadTransaction, StorageError> {
-        self.database().begin_read().map_err(database_error)
+    fn begin_read(&self) -> Result<Reading, StorageError> {
+        let since = self.readers.enter();
+        let transaction = self.database().begin_read().map_err(database_error)?;
+        Ok(Reading {
+            transaction,
+            _since: since,
+        })
     }
 
     pub fn trouble(&self) -> Option<String> {
@@ -481,6 +519,7 @@ impl ShardState {
         Ok(View {
             held: read_all(&transaction, HELD)?,
             records: transaction.open_table(RECORDS).map_err(database_error)?,
+            _since: Arc::clone(&transaction._since),
         })
     }
 
@@ -490,7 +529,7 @@ impl ShardState {
     }
 
     pub fn unfinished(&self, before_ns: i64) -> Result<Vec<(TxId, Shard)>, StorageError> {
-        Ok(read_all::<_, Held>(&self.begin_read()?, HELD)?
+        Ok(read_all::<_, Held>(&*self.begin_read()?, HELD)?
             .into_iter()
             .filter(|(_, held)| held.at_ns < before_ns)
             .map(|(id, held)| (id, held.decider))
@@ -498,7 +537,7 @@ impl ShardState {
     }
 
     pub fn old_decisions(&self, before_ns: i64) -> Result<Vec<(TxId, Decision)>, StorageError> {
-        Ok(read_all::<_, Decision>(&self.begin_read()?, DECIDED)?
+        Ok(read_all::<_, Decision>(&*self.begin_read()?, DECIDED)?
             .into_iter()
             .filter(|(id, decision)| *id != EXPIRED && decision.at_ns < before_ns)
             .collect())
@@ -513,9 +552,12 @@ impl ShardState {
         writer.since_flush += entries.len() as u64;
         let flush = writer.since_flush >= FLUSH_AFTER_ENTRIES
             || writer.flushed_at.elapsed() >= FLUSH_AFTER;
+        let are_gone = writer.earlier_readers.as_ref().is_some_and(|all| Arc::strong_count(all) == 1);
+        let is_settling = are_gone
+            || (writer.earlier_readers.is_some() && writer.flushed_at.elapsed() < SETTLE_WITHIN);
         let database = self.database();
         let mut transaction = begin_lasting(&database)?;
-        if !flush {
+        if !flush && !is_settling {
             transaction.set_quick_repair(false);
             transaction.set_durability(Durability::None).map_err(database_error)?;
         }
@@ -549,6 +591,9 @@ impl ShardState {
         if flush {
             writer.since_flush = 0;
             writer.flushed_at = Instant::now();
+            writer.earlier_readers = self.readers.so_far();
+        } else if are_gone || !is_settling {
+            writer.earlier_readers = None;
         }
         self.revision.send_if_modified(|seen| {
             let newer = revision != *seen;
@@ -573,6 +618,7 @@ impl ShardState {
         transaction.commit().map_err(database_error)?;
         writer.since_flush = 0;
         writer.flushed_at = Instant::now();
+        writer.earlier_readers = self.readers.so_far();
         Ok(())
     }
 
