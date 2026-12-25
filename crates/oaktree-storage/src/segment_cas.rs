@@ -27,6 +27,7 @@ const QUARANTINE_DIR: &str = "quarantine";
 const FIRST_SEGMENT: u32 = 1;
 pub const SYNC_EACH_BELOW: usize = 64;
 const LOCK_POLL: Duration = Duration::from_millis(20);
+const STREAMED_AT_ONCE: usize = 32 << 20;
 
 type EncodedObject = (ObjectId, ObjectKind, u32, Vec<u8>, bool);
 
@@ -614,6 +615,35 @@ impl SegmentCas {
         Ok(blob_id)
     }
 
+    pub fn put_blob_from(&self, source: &mut impl Read) -> Result<(ObjectId, u64), StorageError> {
+        let mut parts: Vec<(ObjectKind, Vec<u8>)> = Vec::new();
+        let mut held = 0;
+        let (blob_id, descriptor) =
+            FastCdcChunker::new(self.config.chunker).scan(source, |part| {
+                held += part.len();
+                parts.push((ObjectKind::Chunk, part.to_vec()));
+                if held >= STREAMED_AT_ONCE {
+                    held = 0;
+                    self.put_batch(&std::mem::take(&mut parts))?;
+                }
+                Ok::<_, StorageError>(())
+            })?;
+        parts.push((ObjectKind::BlobDescriptor, descriptor.encode_canonical()));
+        self.put_batch(&parts)?;
+        Ok((blob_id, descriptor.total_size()))
+    }
+
+    pub fn copy_blob(&self, blob_id: &ObjectId, to: &mut impl Write) -> Result<u64, StorageError> {
+        let mut outcome = Ok(());
+        let size = self.read_blob(blob_id, &mut |part| {
+            if outcome.is_ok() {
+                outcome = to.write_all(part);
+            }
+        })?;
+        outcome?;
+        Ok(size)
+    }
+
     pub fn blob_descriptor(&self, blob_id: &ObjectId) -> Result<BlobDescriptor, StorageError> {
         let object = self.get(blob_id)?;
         if object.kind != ObjectKind::BlobDescriptor {
@@ -669,6 +699,7 @@ impl SegmentCas {
     }
 
     pub fn put_changeset(&self, cs: &Changeset) -> Result<ObjectId, StorageError> {
+        cs.validate_hygiene()?;
         self.put(ObjectKind::Changeset, &cs.encode_canonical())
     }
 
