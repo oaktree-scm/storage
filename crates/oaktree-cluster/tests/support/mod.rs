@@ -37,7 +37,7 @@ pub struct Net {
     cuts: watch::Sender<Cuts>,
     pace: Arc<AtomicU64>,
     network: u8,
-    key: LinkKey,
+    pub key: LinkKey,
     pub shards: u32,
 }
 
@@ -145,9 +145,13 @@ impl Net {
         });
     }
 
+    pub fn listens_at(&self, at: usize) -> SocketAddr {
+        self.nodes[at].config.listen
+    }
+
     pub async fn ask(&self, at: usize, ask: Ask) -> Tested<Reply> {
         let links = Links::new(0, None, self.key.clone())?;
-        let address = self.nodes[at].config.listen.to_string();
+        let address = self.listens_at(at).to_string();
         Ok(links.ask(address.as_str(), Lane::Quick, &ask, Duration::from_secs(5)).await?)
     }
 

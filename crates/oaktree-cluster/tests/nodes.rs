@@ -1,8 +1,11 @@
 mod support;
 
+use oaktree_cluster::link::{Lane, Links};
 use oaktree_cluster::state::{Image, send_image};
 use oaktree_cluster::wire::{Ask, Member, Reply};
-use oaktree_crypto::ObjectId;
+use oaktree_crypto::{
+    LinkEnd, LinkKey, ObjectId, RootKey, link_client_config, link_server_config,
+};
 use oaktree_storage::placement::SHARED;
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use openraft::async_runtime::WatchReceiver;
@@ -13,7 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use support::history::{Done, check};
 use support::{Net, Tested, blocking, eventually};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 fn trace() {
     drop(
@@ -50,6 +57,57 @@ async fn one_node_keeps_what_it_is_told() -> Tested {
     })
     .await??;
     assert_eq!(found, (Some(1), vec![("a/x".to_string(), 2), ("b/x".to_string(), 3)]));
+    Ok(())
+}
+
+async fn shake_hands(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    node: u64,
+    proof: [u8; 32],
+) -> Tested<bool> {
+    stream.write_all(&[&node.to_le_bytes()[..], &proof].concat()).await?;
+    stream.flush().await?;
+    let mut answer = [0; 40];
+    Ok(stream.read_exact(&mut answer).await.is_ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_talks_only_to_who_holds_the_key_of_its_cluster() -> Tested {
+    let net = Net::start(1, 1).await?;
+    let stranger = LinkKey::derive(&RootKey::generate()?);
+    let cases = [
+        (&net.key, LinkEnd::Dialer, 7, true),
+        (&net.key, LinkEnd::Dialer, 8, false),
+        (&net.key, LinkEnd::Answerer, 7, false),
+        (&stranger, LinkEnd::Dialer, 7, false),
+    ];
+    let name = ServerName::try_from("cluster.invalid")?;
+    for (number, (key, end, node, is_let_in)) in cases.into_iter().enumerate() {
+        let tcp = TcpStream::connect(net.listens_at(0)).await?;
+        let connector = TlsConnector::from(link_client_config()?);
+        let mut stream = connector.connect(name.clone(), tcp).await?;
+        let proof = key.proof(stream.get_ref().1, end, node)?;
+        assert_eq!(shake_hands(&mut stream, 7, proof).await?, is_let_in, "case {number}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let acceptor = TlsAcceptor::from(link_server_config()?);
+    let impostor = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await?;
+        let mut stream = acceptor.accept(tcp).await?;
+        let mut shown = [0; 40];
+        stream.read_exact(&mut shown).await?;
+        stream.write_all(&shown).await?;
+        stream.flush().await?;
+        Ok::<_, std::io::Error>(stream.read(&mut shown).await.unwrap_or(0))
+    });
+    let links = Links::new(7, None, net.key.clone())?;
+    let limit = Duration::from_secs(5);
+    let refused = links.ask(address.as_str(), Lane::Quick, &Ask::Barrier(0), limit).await;
+    let refused = refused.err().ok_or("it trusted an impostor")?.to_string();
+    assert!(refused.contains("does not hold this cluster's key"), "{refused}");
+    assert_eq!(impostor.await??, 0, "it said something to an impostor");
     Ok(())
 }
 
