@@ -1,4 +1,5 @@
 use crate::StorageError;
+use crate::known::Known;
 use crate::meta_store::{
     Append, Commit, Guard, Snapshot, counter_key, range_fingerprint, stream_key,
 };
@@ -12,6 +13,7 @@ use serde::de::DeserializeOwned;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow};
+use std::sync::Arc;
 
 pub const LARGEST_PAGE: usize = 1000;
 const MOST_AT_ONCE: usize = 64;
@@ -22,6 +24,7 @@ pub struct AppendIndex(pub usize);
 
 pub struct Transaction {
     snapshot: Box<dyn Snapshot>,
+    known: Arc<Known>,
     reads: BTreeMap<String, Option<u64>>,
     ranges: Vec<Guard>,
     writes: BTreeMap<String, Option<Vec<u8>>>,
@@ -59,9 +62,10 @@ pub fn event_stream(owner: &str) -> Result<String, StorageError> {
 }
 
 impl Transaction {
-    pub fn new(snapshot: Box<dyn Snapshot>) -> Self {
+    pub(crate) fn new(snapshot: Box<dyn Snapshot>, known: Arc<Known>) -> Self {
         Self {
             snapshot,
+            known,
             reads: BTreeMap::new(),
             ranges: Vec::new(),
             writes: BTreeMap::new(),
@@ -128,6 +132,30 @@ impl Transaction {
         self.read_raw(&record_key(space, key)?)?
             .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
             .transpose()
+    }
+
+    pub fn get_known<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+        &mut self,
+        space: &str,
+        key: &str,
+    ) -> Result<Option<T>, StorageError> {
+        let key = record_key(space, key)?;
+        let Some(bytes) = self.read_raw(&key)? else {
+            return Ok(None);
+        };
+        let version = (!self.writes.contains_key(&key))
+            .then(|| self.reads.get(&key).copied().flatten())
+            .flatten();
+        if let Some(version) = version
+            && let Some(known) = self.known.get::<T>(&key, version)
+        {
+            return Ok(Some(T::clone(&known)));
+        }
+        let value: T = serde_json::from_slice(&bytes)?;
+        if let Some(version) = version {
+            self.known.keep(key, version, bytes.len(), Arc::new(value.clone()));
+        }
+        Ok(Some(value))
     }
 
     pub fn put<T: Serialize>(

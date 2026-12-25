@@ -1,3 +1,4 @@
+use crate::known::Known;
 use crate::StorageError;
 use crate::freshness::renew;
 use crate::meta_store::{Committed, LARGEST_COMMIT, MetaStore, RedbStore, Snapshot};
@@ -89,6 +90,7 @@ pub struct RefCasRequest<'a> {
 pub struct MvccCatalog {
     store: Arc<dyn MetaStore>,
     contended: Mutex<()>,
+    known: Arc<Known>,
 }
 
 impl MvccCatalog {
@@ -100,6 +102,7 @@ impl MvccCatalog {
         Self {
             store,
             contended: Mutex::new(()),
+            known: Arc::default(),
         }
     }
 
@@ -108,7 +111,7 @@ impl MvccCatalog {
     }
 
     pub fn begin(&self) -> Result<Transaction, StorageError> {
-        Ok(Transaction::new(self.store.snapshot()?))
+        Ok(Transaction::new(self.store.snapshot()?, Arc::clone(&self.known)))
     }
 
     pub fn snapshot(&self) -> Result<Box<dyn Snapshot>, StorageError> {

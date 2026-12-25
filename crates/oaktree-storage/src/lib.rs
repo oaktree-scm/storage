@@ -1,5 +1,6 @@
 pub mod collect;
 pub mod freshness;
+mod known;
 pub mod meta_store;
 pub mod mvcc_catalog;
 mod pack_format;
@@ -13,7 +14,7 @@ mod trouble;
 
 pub use meta_store::{
     Append, Commit, Committed, Guard, LARGEST_COMMIT, MetaStore, RecordPage, RedbStore, Snapshot, Versioned,
-    apply_group, open_database, counter_key, range_fingerprint, snapshot_of,
+    counter_key, range_fingerprint, snapshot_of,
 };
 pub use mvcc_catalog::{
     DerivedSlot, EVENTS, Event, MvccCatalog, NewEvent, OPLOG, REFS, RefCasRequest, RefOpLogEntry,

@@ -2,7 +2,9 @@ use crate::StorageError;
 use crate::segment_cas::{make_dir, sync_dir, wait_for_store};
 use crate::trouble::{Trouble, WatchedFile};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -352,6 +354,7 @@ impl Snapshot for RedbSnapshot {
 
 const CLOSING: Duration = Duration::from_secs(3);
 const CACHE_BYTES: usize = 1 << 30;
+const SMALL_ENOUGH_TO_CHECK: u64 = 256 << 20;
 
 pub fn open_database(path: &Path, trouble: &Trouble) -> Result<Database, StorageError> {
     let known = [RECORDS.name()];
@@ -360,11 +363,17 @@ pub fn open_database(path: &Path, trouble: &Trouble) -> Result<Database, Storage
     let is_new = transaction.list_tables().map_err(database_error)?.next().is_none();
     drop(transaction);
     if is_new {
-        let transaction = database.begin_write().map_err(database_error)?;
+        let transaction = begin_lasting(&database)?;
         transaction.open_table(RECORDS).map_err(database_error)?;
         transaction.commit().map_err(database_error)?;
     }
     Ok(database)
+}
+
+pub fn begin_lasting(database: &Database) -> Result<WriteTransaction, StorageError> {
+    let mut transaction = database.begin_write().map_err(database_error)?;
+    transaction.set_quick_repair(true);
+    Ok(transaction)
 }
 
 pub fn open_tables(
@@ -377,7 +386,14 @@ pub fn open_tables(
     make_dir(parent)?;
     let database = wait_for_store(CLOSING, || {
         let file = WatchedFile::open(path, trouble.clone())?;
-        let opened = Database::builder().set_cache_size(cache_bytes).create_with_backend(file);
+        let name = path.display().to_string();
+        let opened = Database::builder()
+            .set_cache_size(cache_bytes)
+            .set_repair_callback(move |session| {
+                let done = session.progress() * 100.0;
+                tracing::warn!("{name} was not closed properly; checking all of it, {done:.0}% done");
+            })
+            .create_with_backend(file);
         opened.map_err(|error| match error {
             redb::DatabaseError::DatabaseAlreadyOpen => {
                 StorageError::StoreBusy(path.display().to_string())
@@ -411,11 +427,10 @@ pub fn snapshot_of(database: &Database) -> Result<Box<dyn Snapshot>, StorageErro
     Ok(Box::new(RedbSnapshot { table }))
 }
 
-pub fn apply_group<'a>(
-    database: &Database,
+fn apply_group<'a>(
+    transaction: WriteTransaction,
     commits: impl Iterator<Item = &'a Commit>,
 ) -> Result<Vec<Result<Committed, StorageError>>, StorageError> {
-    let transaction = database.begin_write().map_err(database_error)?;
     let mut results = Vec::new();
     {
         let mut table = transaction.open_table(RECORDS).map_err(database_error)?;
@@ -450,10 +465,10 @@ impl RedbStore {
         let database = std::sync::Arc::new(open_database(path.as_ref(), &trouble)?);
         let (announce, revisions) = watch::channel(snapshot_of(&database)?.revision_for("")?);
         let (submissions, inbox) = mpsc::channel();
-        let writer_database = std::sync::Arc::clone(&database);
+        let (writer_database, own_path) = (std::sync::Arc::clone(&database), path.as_ref().to_path_buf());
         let writer = std::thread::Builder::new()
             .name("oak-meta-writer".to_string())
-            .spawn(move || write_groups(&writer_database, &inbox, &announce))?;
+            .spawn(move || write_groups(&writer_database, &own_path, &inbox, &announce))?;
         Ok(Self {
             database,
             submissions: Some(submissions),
@@ -466,7 +481,7 @@ impl RedbStore {
 
 impl RedbStore {
     pub fn load(&self, records: &RecordPage) -> Result<(), StorageError> {
-        let transaction = self.database.begin_write().map_err(database_error)?;
+        let transaction = begin_lasting(&self.database)?;
         let latest = records.iter().find(|(key, _)| key == REVISION_KEY);
         {
             let mut table = transaction.open_table(RECORDS).map_err(database_error)?;
@@ -478,13 +493,20 @@ impl RedbStore {
 
 fn write_groups(
     database: &Database,
+    path: &Path,
     inbox: &mpsc::Receiver<Submission>,
     announce: &watch::Sender<u64>,
 ) {
     while let Ok(first) = inbox.recv() {
         let mut group = vec![first];
         group.extend(inbox.try_iter().take(MAX_GROUPED_COMMITS - 1));
-        match apply_group(database, group.iter().map(|s| &s.commit)) {
+        let is_small = std::fs::metadata(path).is_ok_and(|file| file.len() <= SMALL_ENOUGH_TO_CHECK);
+        let begun = match is_small {
+            true => database.begin_write().map_err(database_error),
+            false => begin_lasting(database),
+        };
+        let applied = begun.and_then(|own| apply_group(own, group.iter().map(|s| &s.commit)));
+        match applied {
             Ok(results) => {
                 if let Some(latest) = results.iter().flatten().map(|c| c.revision).max() {
                     announce.send_replace(latest);

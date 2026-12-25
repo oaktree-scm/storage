@@ -1,7 +1,7 @@
 use crate::command::{Answer, Command, Oak, TxId, decode, encode};
 use crate::replica::unavailable;
 use oaktree_storage::meta_store::{
-    RECORDS, apply_commit, apply_writes, check_guards, database_error, load_records, open_tables,
+    RECORDS, apply_commit, apply_writes, begin_lasting, check_guards, database_error, load_records, open_tables,
     read_record, read_revision, scan_records,
 };
 use oaktree_storage::placement::Shard;
@@ -380,7 +380,7 @@ fn open(path: &Path, trouble: &Trouble) -> Result<Database, StorageError> {
         FENCES.name(),
     ];
     let database = open_tables(path, &known, CACHE_BYTES, trouble)?;
-    let transaction = database.begin_write().map_err(database_error)?;
+    let transaction = begin_lasting(&database)?;
     transaction.open_table(RECORDS).map_err(database_error)?;
     transaction.open_table(RAFT).map_err(database_error)?;
     transaction.open_table(HELD).map_err(database_error)?;
@@ -504,8 +504,9 @@ impl ShardState {
         let flush = writer.since_flush >= FLUSH_AFTER_ENTRIES
             || writer.flushed_at.elapsed() >= FLUSH_AFTER;
         let database = self.database();
-        let mut transaction = database.begin_write().map_err(database_error)?;
+        let mut transaction = begin_lasting(&database)?;
         if !flush {
+            transaction.set_quick_repair(false);
             transaction.set_durability(Durability::None).map_err(database_error)?;
         }
         let mut answers = Vec::with_capacity(entries.len());
@@ -549,7 +550,7 @@ impl ShardState {
 
     pub fn flush(&self) -> Result<(), StorageError> {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let transaction = self.database().begin_write().map_err(database_error)?;
+        let transaction = begin_lasting(&self.database())?;
         {
             let mut raft = transaction.open_table(RAFT).map_err(database_error)?;
             let count = raft
@@ -604,7 +605,7 @@ impl ShardState {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut database = self.database.write().unwrap_or_else(|e| e.into_inner());
         let fresh = open(&incoming.0, &self.trouble)?;
-        let transaction = fresh.begin_write().map_err(database_error)?;
+        let transaction = begin_lasting(&fresh)?;
         {
             let mut raft = transaction.open_table(RAFT).map_err(database_error)?;
             raft.insert(APPLIED, encode(&meta.last_log_id)?.as_slice()).map_err(database_error)?;
@@ -749,7 +750,7 @@ impl ImageBuilder {
     }
 
     pub fn finish(self) -> Result<Incoming, StorageError> {
-        let transaction = self.database.begin_write().map_err(database_error)?;
+        let transaction = begin_lasting(&self.database)?;
         transaction
             .open_table(RAFT)
             .map_err(database_error)?
