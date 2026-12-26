@@ -38,7 +38,7 @@ const IN_PROGRESS: &str = "a change in progress";
 const FLUSH_AFTER_ENTRIES: u64 = 8192;
 const FLUSH_AFTER: Duration = Duration::from_secs(60);
 const SETTLE_WITHIN: Duration = Duration::from_secs(2);
-const CACHE_BYTES: usize = 128 << 20;
+pub const CACHE_BYTES: usize = 128 << 20;
 const IMAGE_PART: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
