@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-cluster"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1164,7 +1164,7 @@ source = "git+https://github.com/oaktree-scm/guard?tag=v0.1.1#62a013fdaccd46f1e8
 
 [[package]]
 name = "oaktree-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "oaktree-core",
