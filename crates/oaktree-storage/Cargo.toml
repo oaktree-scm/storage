@@ -14,7 +14,6 @@ oaktree-crypto = { workspace = true }
 rayon = { workspace = true }
 redb = { workspace = true }
 rustix = { workspace = true }
-schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

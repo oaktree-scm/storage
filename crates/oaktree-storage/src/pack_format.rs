@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use oaktree_core::ObjectKind;
 use oaktree_crypto::ObjectId;
 use crate::StorageError;
-use crate::segment_cas::ObjectKind;
 
 pub const FRAME_MAGIC: [u8; 4] = *b"OKF2";
 pub const FRAME_HEADER_BYTES: usize = 56;
@@ -93,7 +93,7 @@ pub fn parse_frame_header(raw: &[u8]) -> Option<FrameHeader> {
     }
     Some(FrameHeader {
         id: object_id(&raw[16..48]),
-        kind: ObjectKind::from_tag(raw[4]).ok()?,
+        kind: ObjectKind::from_tag(raw[4])?,
         compressed: raw[5] == 1,
         raw_len: le_u32(&raw[8..12]),
         stored_len: le_u32(&raw[12..16]),
@@ -141,7 +141,7 @@ fn decode_index_record(raw: &[u8]) -> Option<IndexRecord> {
     }
     let header = FrameHeader {
         id: object_id(&raw[12..44]),
-        kind: ObjectKind::from_tag(raw[2]).ok()?,
+        kind: ObjectKind::from_tag(raw[2])?,
         compressed: raw[3] == 1,
         raw_len: le_u32(&raw[44..48]),
         stored_len: le_u32(&raw[48..52]),

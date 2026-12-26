@@ -1,8 +1,6 @@
 use crate::StorageError;
-use crate::segment_cas::RawCasWireFrame;
+use oaktree_core::{Position, RawCasWireFrame};
 use oaktree_crypto::ObjectId;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -27,13 +25,6 @@ pub trait Copies: Send + Sync {
     fn spares(&self, _held: &[ObjectId]) -> Result<Vec<ObjectId>, StorageError> {
         Ok(Vec::new())
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Position {
-    pub id: ObjectId,
-    pub parents: Vec<ObjectId>,
-    pub depth: u64,
 }
 
 #[derive(Debug, Clone)]

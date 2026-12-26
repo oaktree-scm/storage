@@ -3,9 +3,9 @@ use crate::StorageError;
 use crate::freshness::renew;
 use crate::meta_store::{Committed, LARGEST_COMMIT, MetaStore, RedbStore, Snapshot};
 use crate::transaction::{
-    LARGEST_PAGE, Transaction, derived_key, event_stream, parse_object_id, parse_sequence, record_key, ref_key,
+    Transaction, derived_key, event_stream, parse_object_id, parse_sequence, record_key, ref_key,
 };
-use oaktree_core::validate_kv_component;
+use oaktree_core::{LARGEST_PAGE, RefOpLogEntry, validate_kv_component};
 use oaktree_crypto::ObjectId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -50,18 +50,6 @@ impl DerivedSlot {
             Self::ContentIndex => "contents",
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefOpLogEntry {
-    #[serde(default)]
-    pub seq: u64,
-    pub timestamp_ns: i64,
-    pub principal: String,
-    pub ref_name: String,
-    pub old_target: Option<ObjectId>,
-    pub new_target: Option<ObjectId>,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

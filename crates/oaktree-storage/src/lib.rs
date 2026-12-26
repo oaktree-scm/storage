@@ -17,18 +17,18 @@ pub use meta_store::{
     counter_key, range_fingerprint, snapshot_of,
 };
 pub use mvcc_catalog::{
-    DerivedSlot, EVENTS, Event, MvccCatalog, NewEvent, OPLOG, REFS, RefCasRequest, RefOpLogEntry,
+    DerivedSlot, EVENTS, Event, MvccCatalog, NewEvent, OPLOG, REFS, RefCasRequest,
 };
 pub use transaction::{
-    AppendIndex, DERIVED, LARGEST_PAGE, Transaction, derived_subject, event_stream, parse_object_id,
+    AppendIndex, DERIVED, Transaction, derived_subject, event_stream, parse_object_id,
 };
 pub use segment_cas::{
-    DamagedRange, IntegrityReport, LOCK_FILE, SYNC_EACH_BELOW, ObjectKind, RawCasWireFrame, RecoveryReport, SegmentCas,
-    SegmentCasConfig, StoredObject, encode_blob, exclusive_lock, free_space, make_dir, make_private_dir, sync_all_within, sync_dir, sync_dirs, write_file_atomic, write_private_file,
+    DamagedRange, IntegrityReport, LOCK_FILE, SYNC_EACH_BELOW, RecoveryReport, SegmentCas,
+    SegmentCasConfig, StoredObject, encode_blob, exclusive_lock, free_space, make_dir, make_private_dir, pack_frame, sync_all_within, sync_dir, sync_dirs, unpack_frame, write_file_atomic, write_private_file,
 };
 pub use collect::Collected;
 pub use scrub::HealthReport;
-pub use source::{Copies, ObjectSource, Past, Position, Upstream};
+pub use source::{Copies, ObjectSource, Past, Upstream};
 pub use trouble::{Trouble, see_what_is_on_disk};
 
 fn or_nothing(id: &Option<oaktree_crypto::ObjectId>) -> String {
@@ -97,6 +97,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use oaktree_core::{ObjectKind, RawCasWireFrame};
     use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 
     fn unique_temp_dir(label: &str) -> std::path::PathBuf {

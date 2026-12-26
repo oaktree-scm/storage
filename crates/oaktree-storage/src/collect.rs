@@ -1,5 +1,6 @@
 use crate::StorageError;
-use crate::segment_cas::{RawCasWireFrame, SegmentCas};
+use crate::segment_cas::SegmentCas;
+use oaktree_core::RawCasWireFrame;
 use oaktree_crypto::ObjectId;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -76,7 +77,8 @@ impl SegmentCas {
 mod tests {
     use super::*;
     use crate::SegmentCasConfig;
-    use crate::segment_cas::ObjectKind;
+    use crate::segment_cas::pack_frame;
+    use oaktree_core::ObjectKind;
 
     #[test]
     fn a_segment_stays_while_what_it_holds_is_being_made_durable()
@@ -93,7 +95,7 @@ mod tests {
                 .collect()
         };
         let append = |bytes: &[u8]| -> Result<ObjectId, StorageError> {
-            let frame = RawCasWireFrame::packed(ObjectKind::Chunk, bytes)?;
+            let frame = pack_frame(ObjectKind::Chunk, bytes)?;
             let id = frame.id;
             let object = (id, frame.kind, frame.raw_len, frame.payload, frame.compressed);
             cas.append_frames(&[object], |_| true)?;

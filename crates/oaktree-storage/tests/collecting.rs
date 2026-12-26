@@ -1,7 +1,7 @@
+use oaktree_core::{ObjectKind, RawCasWireFrame};
 use oaktree_crypto::ObjectId;
 use oaktree_storage::{
-    Copies, ObjectKind, ObjectSource, Past, RawCasWireFrame, SegmentCas, SegmentCasConfig,
-    StorageError,
+    Copies, ObjectSource, Past, SegmentCas, SegmentCasConfig, StorageError, pack_frame,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,7 +167,7 @@ fn a_description_without_its_parts_does_not_stop_the_contents_from_being_kept() 
     let text = contents(3).repeat(40);
     let (id, objects) = cas.encode_blob(&text);
     let (kind, description) = objects.last().ok_or("no description")?;
-    cas.put_raw_wire_batch_verified(&[RawCasWireFrame::packed(*kind, description)?])?;
+    cas.put_raw_wire_batch_verified(&[pack_frame(*kind, description)?])?;
     assert!(cas.contains(&id) && cas.get_blob_bytes(&id).is_err());
     assert_eq!(cas.put_blob_bytes(&text)?, id);
     assert_eq!(cas.get_blob_bytes(&id)?, text);

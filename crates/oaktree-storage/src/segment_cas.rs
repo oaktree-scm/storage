@@ -5,8 +5,10 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use oaktree_core::{BlobDescriptor, Changeset, ChunkerParams, FastCdcChunker};
-use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
+use oaktree_core::{
+    BlobDescriptor, Changeset, ChunkerParams, FastCdcChunker, ObjectKind, RawCasWireFrame,
+};
+use oaktree_crypto::{ObjectId, hash_domain};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use crate::StorageError;
@@ -30,48 +32,6 @@ const LOCK_POLL: Duration = Duration::from_millis(20);
 const STREAMED_AT_ONCE: usize = 32 << 20;
 
 type EncodedObject = (ObjectId, ObjectKind, u32, Vec<u8>, bool);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ObjectKind {
-    Chunk,
-    BlobDescriptor,
-    Changeset,
-    TreeNode,
-    Derived,
-}
-
-impl ObjectKind {
-    pub const fn to_tag(self) -> u8 {
-        match self {
-            Self::Chunk => 1,
-            Self::BlobDescriptor => 2,
-            Self::Changeset => 3,
-            Self::TreeNode => 4,
-            Self::Derived => 5,
-        }
-    }
-
-    pub fn from_tag(tag: u8) -> Result<Self, StorageError> {
-        match tag {
-            1 => Ok(Self::Chunk),
-            2 => Ok(Self::BlobDescriptor),
-            3 => Ok(Self::Changeset),
-            4 => Ok(Self::TreeNode),
-            5 => Ok(Self::Derived),
-            _ => Err(StorageError::CorruptFrame(format!("invalid object kind tag: {tag}"))),
-        }
-    }
-
-    pub const fn hash_domain(self) -> HashDomain {
-        match self {
-            Self::Chunk => HashDomain::Chunk,
-            Self::BlobDescriptor => HashDomain::Blob,
-            Self::Changeset => HashDomain::Changeset,
-            Self::TreeNode => HashDomain::Tree,
-            Self::Derived => HashDomain::Derived,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SegmentCasConfig {
@@ -102,53 +62,30 @@ impl Default for SegmentCasConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RawCasWireFrame {
-    pub id: ObjectId,
-    pub kind: ObjectKind,
-    pub raw_len: u32,
-    pub compressed: bool,
-    pub payload: Vec<u8>,
+pub fn pack_frame(kind: ObjectKind, raw: &[u8]) -> Result<RawCasWireFrame, StorageError> {
+    let (payload, compressed) = encode_payload(raw, PACKED_LEVEL)?;
+    Ok(RawCasWireFrame {
+        id: hash_domain(kind.hash_domain(), raw),
+        kind,
+        raw_len: u32::try_from(raw.len()).unwrap_or(u32::MAX),
+        compressed,
+        payload,
+    })
 }
 
-impl RawCasWireFrame {
-    pub fn plain(kind: ObjectKind, payload: Vec<u8>) -> Self {
-        Self {
-            id: hash_domain(kind.hash_domain(), &payload),
-            kind,
-            raw_len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
-            compressed: false,
-            payload,
-        }
-    }
-}
-
-impl RawCasWireFrame {
-    pub fn packed(kind: ObjectKind, raw: &[u8]) -> Result<Self, StorageError> {
-        let (payload, compressed) = encode_payload(raw, PACKED_LEVEL)?;
-        Ok(Self {
-            id: hash_domain(kind.hash_domain(), raw),
-            kind,
-            raw_len: u32::try_from(raw.len()).unwrap_or(u32::MAX),
-            compressed,
-            payload,
+pub fn unpack_frame(frame: &RawCasWireFrame) -> Result<Vec<u8>, StorageError> {
+    let raw = match frame.compressed {
+        true => decode_zstd_bounded(&frame.payload, frame.raw_len as usize)?,
+        false => frame.payload.clone(),
+    };
+    let actual = hash_domain(frame.kind.hash_domain(), &raw);
+    if actual == frame.id {
+        Ok(raw)
+    } else {
+        Err(StorageError::IntegrityMismatch {
+            expected: frame.id,
+            actual,
         })
-    }
-
-    pub fn unpacked(&self) -> Result<Vec<u8>, StorageError> {
-        let raw = match self.compressed {
-            true => decode_zstd_bounded(&self.payload, self.raw_len as usize)?,
-            false => self.payload.clone(),
-        };
-        let actual = hash_domain(self.kind.hash_domain(), &raw);
-        if actual == self.id {
-            Ok(raw)
-        } else {
-            Err(StorageError::IntegrityMismatch {
-                expected: self.id,
-                actual,
-            })
-        }
     }
 }
 

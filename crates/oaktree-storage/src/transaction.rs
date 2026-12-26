@@ -3,10 +3,8 @@ use crate::known::Known;
 use crate::meta_store::{
     Append, Commit, Guard, Snapshot, counter_key, range_fingerprint, read_total, stream_key,
 };
-use crate::mvcc_catalog::{
-    DerivedSlot, EVENTS, NewEvent, OPLOG, REF_LOCKS, REFS, RefCasRequest, RefOpLogEntry,
-};
-use oaktree_core::{validate_kv_component, validate_ref_name};
+use crate::mvcc_catalog::{DerivedSlot, EVENTS, NewEvent, OPLOG, REF_LOCKS, REFS, RefCasRequest};
+use oaktree_core::{RefOpLogEntry, validate_kv_component, validate_ref_name};
 use oaktree_crypto::ObjectId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +13,6 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
-pub const LARGEST_PAGE: usize = 1000;
 const MOST_AT_ONCE: usize = 64;
 pub const DERIVED: &str = "derived";
 

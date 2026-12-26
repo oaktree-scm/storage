@@ -1,6 +1,7 @@
 mod crash;
 
 use crash::{copy_while_open, needs_a_walk};
+use oaktree_core::ObjectKind;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -11,9 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use oaktree_crypto::ObjectId;
-use oaktree_storage::{
-    Commit, MetaStore, ObjectKind, RedbStore, SegmentCas, SegmentCasConfig, StorageError,
-};
+use oaktree_storage::{Commit, MetaStore, RedbStore, SegmentCas, SegmentCasConfig, StorageError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type Stored = BTreeMap<ObjectId, Vec<u8>>;

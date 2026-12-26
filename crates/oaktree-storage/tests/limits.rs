@@ -1,7 +1,8 @@
-use oaktree_core::{Changeset, FileMode, FileMutation, RepoPath};
+use oaktree_core::{Changeset, FileMode, FileMutation, ObjectKind, RawCasWireFrame, RepoPath};
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use oaktree_storage::{
-    LARGEST_COMMIT, MvccCatalog, ObjectKind, RawCasWireFrame, SegmentCas, SegmentCasConfig, StorageError,
+    LARGEST_COMMIT, MvccCatalog, SegmentCas, SegmentCasConfig, StorageError, pack_frame,
+    unpack_frame,
 };
 use std::collections::BTreeMap;
 
@@ -67,7 +68,7 @@ fn an_object_over_the_limit_is_refused_however_it_arrives() -> TestResult {
     assert!(too_large(cas.put_batch(&batch).map(|_| ())));
     for frame in [
         RawCasWireFrame::plain(ObjectKind::Chunk, over.clone()),
-        RawCasWireFrame::packed(ObjectKind::Chunk, &over)?,
+        pack_frame(ObjectKind::Chunk, &over)?,
     ] {
         assert!(too_large(cas.put_raw_wire_batch_verified(std::slice::from_ref(&frame))));
         for claimed in [0, 10, 999, 1_000] {
@@ -79,7 +80,7 @@ fn an_object_over_the_limit_is_refused_however_it_arrives() -> TestResult {
     let renamed = RawCasWireFrame { id: id(9), ..RawCasWireFrame::plain(ObjectKind::Chunk, vec![2]) };
     let refused = cas.put_raw_wire_batch_verified(std::slice::from_ref(&renamed));
     assert!(matches!(refused, Err(StorageError::IntegrityMismatch { .. })));
-    assert!(matches!(renamed.unpacked(), Err(StorageError::IntegrityMismatch { .. })));
+    assert!(matches!(unpack_frame(&renamed), Err(StorageError::IntegrityMismatch { .. })));
     assert!(!cas.contains(&renamed.id) && !cas.contains(&hash_domain(HashDomain::Chunk, &[1])));
     Ok(())
 }
